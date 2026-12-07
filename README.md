@@ -23,4 +23,4 @@ Use the [Camera Studio guide](docs/CAMERA.md) for camera companions, recording, 
 
 Camera capture depends on the Android build and exposed camera modes. Camera concurrency, torch, telephoto, zoom, protected screens and restricted paths vary by device. OBS can capture the scrcpy window. The Windows release offers no native virtual webcam, and ADM currently has no Tailscale integration.
 
-See [security guidance](SECURITY.md), [contribution instructions](CONTRIBUTING.md), [test coverage](TEST_REPORT.md), and [dependency notices](THIRD_PARTY_NOTICES.md). The proposed original-source license is [Apache 2.0](LICENSE), pending owner approval for the initial public release.
+See [security guidance](SECURITY.md), [contribution instructions](CONTRIBUTING.md), [test coverage](TEST_REPORT.md), and [dependency notices](THIRD_PARTY_NOTICES.md). The original ADM source code is licensed under the [Apache License, Version 2.0](LICENSE).
