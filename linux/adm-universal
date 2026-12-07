@@ -16,6 +16,7 @@ from pathlib import Path
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "adm-universal/devices.json"
 HELPER = "local.adm.screenfill"
+COMPANION = "local.adm.companion"
 DECODER_ARGS = []
 PRESETS = {
     "Adaptive": ("Adaptive", "30", "Auto"),
@@ -178,6 +179,7 @@ class Session:
     fps: str = "Waiting for video"
     warning: str = ""
     fill: bool = False
+    fill_package: str = HELPER
     torch: bool = False
 
     def info(self):
@@ -197,12 +199,20 @@ class Session:
 
     def light(self, enabled):
         if enabled:
-            if "package:" not in adb("-s", self.serial, "shell", "pm", "path", HELPER):
+            try:
+                has_companion = "package:" in adb("-s", self.serial, "shell", "pm", "path", COMPANION)
+            except RuntimeError:
+                has_companion = False
+            self.fill_package = COMPANION if has_companion else HELPER
+            if "package:" not in adb("-s", self.serial, "shell", "pm", "path", self.fill_package):
                 raise RuntimeError("Build and install the optional Screen Fill Light helper on this phone first.")
             result = adb("-s", self.serial, "shell", "am", "start", "-W", "-n",
-                         f"{HELPER}/.FillLightActivity", timeout=9)
+                         f"{self.fill_package}/.FillLightActivity", timeout=9)
             if not re.search(r"^Status:\s+ok\s*$", result, re.M):
                 raise RuntimeError("Android did not confirm the fill-light activity.")
+        elif self.fill_package == COMPANION:
+            adb("-s", self.serial, "shell", "am", "start", "-n",
+                f"{COMPANION}/.FillLightActivity", "--ez", "adm_stop", "true")
         else:
             adb("-s", self.serial, "shell", "am", "force-stop", HELPER)
         self.fill = enabled
@@ -226,7 +236,7 @@ class Manager:
         self.stats = tk.StringVar()
         self.settings = [tk.StringVar(value=value) for value in
                          ("1920x1080", "30", "8M", "h264", "0", "Auto")]
-        root.title("Android Device Manager Universal 1.1")
+        root.title("Android Device Manager Universal 1.2")
         root.columnconfigure(0, weight=1)
         panel = ttk.Frame(root, padding=14)
         panel.grid(sticky="nsew")
@@ -251,7 +261,8 @@ class Manager:
         self.buttons(panel, 12, {"Screen fill light": self.fill, "Rear torch": self.toggle_torch,
                                  "Record / stop MKV": self.record,
                                  "Stop camera": self.stop_session})
-        for index, variable in enumerate((self.stats, self.battery, self.status), 13):
+        self.buttons(panel, 13, {"Peripheral Manager": self.peripherals})
+        for index, variable in enumerate((self.stats, self.battery, self.status), 14):
             ttk.Label(panel, textvariable=variable, wraplength=600).grid(
                 row=index, column=0, columnspan=2, sticky="w", pady=4)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -381,6 +392,19 @@ class Manager:
     def mirror(self):
         device = self.selected_device()
         subprocess.Popen(["scrcpy", "-s", resolve(device, self.devices), *DECODER_ARGS, f"--window-title={device['name']}"])
+
+    def peripherals(self):
+        device = self.selected_device()
+        serial = resolve(device, self.devices)
+        installed = Path("/usr/lib/adm-universal/peripheral/manager.py")
+        source = Path(__file__).resolve().parents[1] / "peripheral/manager.py"
+        entry = installed if installed.is_file() else source
+        adb_path = shutil.which("adb")
+        if not entry.is_file() or not adb_path:
+            raise RuntimeError("Peripheral Manager or ADB is unavailable.")
+        identity = device.get("usb") or device["name"]
+        subprocess.Popen([sys.executable, str(entry), "--adb", adb_path, "--serial", serial,
+                          "--name", device["name"], "--profile-id", identity])
 
     def files(self):
         available = connected()
@@ -541,7 +565,7 @@ class Manager:
 def main():
     global tk, filedialog, messagebox, simpledialog, ttk
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", action="version", version="Android Device Manager Universal 1.1")
+    parser.add_argument("--version", action="version", version="Android Device Manager Universal 1.2")
     parser.add_argument("--software-decoding", action="store_true",
                         help="Disable hardware video decoding for virtual or unsupported GPUs.")
     if parser.parse_args().software_decoding:

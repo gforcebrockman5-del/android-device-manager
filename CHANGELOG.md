@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.0 development preview
+
+Adds the optional ADM Companion and desktop Peripheral Manager. The preview uses an operator-entered code over ADB reverse. It includes Windows and X11 input adapters, macro profile import and export, a basic absolute pointer, stream hotkeys, foreground battery telemetry, and the new fill-light activity with legacy fallback.
+
 ## v1.1.0 initial public release candidate
 
 Universal Windows and Linux source, graphical bidirectional file transfers, verified wireless endpoint recovery, branded desktop launchers and separate dependency installation.

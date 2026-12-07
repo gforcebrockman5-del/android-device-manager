@@ -18,6 +18,9 @@ payload = {
     "LICENSE": "LICENSE",
     "INSTALL.md": "docs/INSTALL.md",
     "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+    "adm-peripheral-manager.py": "peripheral/manager.py",
+    "input_backend.py": "peripheral/input_backend.py",
+    "PERIPHERALS.md": "docs/PERIPHERALS.md",
 }
 checksums = []
 for name, source in payload.items():

@@ -1,12 +1,12 @@
 pkgname=adm-universal
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc='Android device and scrcpy camera session manager'
 arch=('any')
 license=('Apache-2.0')
 depends=('python' 'tk' 'scrcpy' 'android-tools' 'coreutils')
-optdepends=('android-udev: USB device rules')
-source=('adm-universal' 'adm-file-manager' 'adm-universal.desktop' 'adm-universal.png' 'LICENSE' 'INSTALL.md' 'THIRD_PARTY_NOTICES.md')
+optdepends=('android-udev: USB device rules' 'libxtst: peripheral input on X11')
+source=('adm-universal' 'adm-file-manager' 'adm-universal.desktop' 'adm-universal.png' 'LICENSE' 'INSTALL.md' 'THIRD_PARTY_NOTICES.md' 'adm-peripheral-manager.py' 'input_backend.py' 'PERIPHERALS.md')
 sha256sums=(
 @SHA256SUMS@
 )
@@ -19,4 +19,7 @@ package() {
     install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/adm-universal/LICENSE"
     install -Dm644 "$srcdir/INSTALL.md" "$pkgdir/usr/share/doc/adm-universal/INSTALL.md"
     install -Dm644 "$srcdir/THIRD_PARTY_NOTICES.md" "$pkgdir/usr/share/doc/adm-universal/THIRD_PARTY_NOTICES.md"
+    install -Dm644 "$srcdir/adm-peripheral-manager.py" "$pkgdir/usr/lib/adm-universal/peripheral/manager.py"
+    install -Dm644 "$srcdir/input_backend.py" "$pkgdir/usr/lib/adm-universal/peripheral/input_backend.py"
+    install -Dm644 "$srcdir/PERIPHERALS.md" "$pkgdir/usr/share/doc/adm-universal/PERIPHERALS.md"
 }

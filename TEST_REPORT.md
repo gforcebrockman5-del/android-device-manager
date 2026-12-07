@@ -1,5 +1,7 @@
 # Release candidate validation
 
+The [Peripheral Expansion test report](docs/PERIPHERAL_TEST_REPORT.md) covers the newer v1.2 preview independently.
+
 ## Physical Android device on the Windows test host
 
 - Windows first-run registration logic accepted a newly created test profile via USB and wrote the disposable registry. The prompts were driven by a test fixture. The console dashboard and camera-companion buttons were outside this test.

@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-title Android Device Manager Universal 1.1
+title Android Device Manager Universal 1.2
 
 rem Locate scrcpy and adb. The batch file should live in the scrcpy folder.
 cd /d "%~dp0"
@@ -17,7 +17,7 @@ set "ADM_SELF=%~f0"
 powershell.exe -NoLogo -NoProfile -STA -Command "$ErrorActionPreference='Stop'; $source=[IO.File]::ReadAllText($env:ADM_SELF); $marker=[regex]::Match($source,'(?m)^:__MANAGER_PS__\r?$'); if(-not $marker.Success){exit 255}; & ([scriptblock]::Create($source.Substring($marker.Index+$marker.Length)))"
 if errorlevel 1 (
   echo.
-  echo Universal 1.1 could not start or stopped unexpectedly. See the error above.
+  echo Universal 1.2 could not start or stopped unexpectedly. See the error above.
   pause
 )
 exit /b
@@ -244,9 +244,10 @@ try {
         $d.UsbRes=$ur;$d.WifiRes=$wr;$d.FrontRes=$fr;$d.UsbRate=$ub;$d.WifiRate=$wb;$d.UsbFrontRate=$uf;$d.WifiFrontRate=$wf;$d.Fps=[int]$fps;Save-Registry
     }
     . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $env:ADM_SELF) 'ADM_FileManager_Launch.ps1'))))
+    . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $env:ADM_SELF) 'ADM_Peripheral_Launch.ps1'))))
     function Device-Menu($d){
-        while($true){Clear-Host;Write-Host $d.Name;Write-Host '[1] Screen  [2] Rear  [3] Front  [4] Android shell';Write-Host '[5] Camera modes  [6] Enable wireless ADB  [7] Quality  [F] File Manager';Write-Host '[B] Back'
-            switch((Read-CameraMenuInput 'Select').ToUpperInvariant()){'1'{Start-Device $d screen};'2'{Start-Device $d rear};'3'{Start-Device $d front};'4'{Start-Device $d shell};'5'{Start-Device $d modes};'6'{Start-Device $d wireless};'7'{Quality $d};'F'{Open-FileManager $d};'B'{return}}
+        while($true){Clear-Host;Write-Host $d.Name;Write-Host '[1] Screen  [2] Rear  [3] Front  [4] Android shell';Write-Host '[5] Camera modes  [6] Enable wireless ADB  [7] Quality  [F] File Manager  [P] Peripheral Manager';Write-Host '[B] Back'
+            switch((Read-CameraMenuInput 'Select').ToUpperInvariant()){'1'{Start-Device $d screen};'2'{Start-Device $d rear};'3'{Start-Device $d front};'4'{Start-Device $d shell};'5'{Start-Device $d modes};'6'{Start-Device $d wireless};'7'{Quality $d};'F'{Open-FileManager $d};'P'{Open-PeripheralManager $d};'B'{return}}
         }
     }
     function Registry-Menu {
@@ -340,7 +341,7 @@ try {
             $left+=('[{0}] Screen [{1}] Rear [{2}] Front' -f ($index+1),($index+3),($index+5))
             $left+=('    '+$name.TrimEnd())
         }
-        $left+=@('', '[7] USB Connected Device','[8] List ADB devices','[0] Network discovery','[T] Terminal / ADB shell','[D] Saved device management','[R] Refresh telemetry','[C] Active Camera Sessions','[F] File Manager','[9] Exit','','* Estimates; USB current if exposed.','5-15 min rolling battery trend.','History retained while app is open.')
+        $left+=@('', '[7] USB Connected Device','[8] List ADB devices','[0] Network discovery','[T] Terminal / ADB shell','[D] Saved device management','[R] Refresh telemetry','[C] Active Camera Sessions','[F] File Manager','[P] Peripheral Manager','[9] Exit','','* Estimates; USB current if exposed.','5-15 min rolling battery trend.','History retained while app is open.')
         Clear-Host
         $width=0
         try { $width=[Console]::WindowWidth } catch [IO.IOException] {}
@@ -369,6 +370,6 @@ try {
             }
             continue
         }
-        switch($key){'A'{Add-Device};'7'{Usb-Menu};'8'{& $adb devices -l;Pause-Menu};'0'{Scan-Network};'T'{Terminal-Menu};'D'{Registry-Menu};'C'{Camera-SessionsMenu};'F'{Open-FileManager};'9'{if(Close-ManagedCameras){exit 0}}}
+        switch($key){'A'{Add-Device};'7'{Usb-Menu};'8'{& $adb devices -l;Pause-Menu};'0'{Scan-Network};'T'{Terminal-Menu};'D'{Registry-Menu};'C'{Camera-SessionsMenu};'F'{Open-FileManager};'P'{$d=Pick-Device;if($d){Open-PeripheralManager $d}};'9'{if(Close-ManagedCameras){exit 0}}}
     }
-}catch{Write-Host ('Universal 1.1 error: '+$_.Exception.Message) -ForegroundColor Yellow;exit 1}
+}catch{Write-Host ('Universal 1.2 error: '+$_.Exception.Message) -ForegroundColor Yellow;exit 1}

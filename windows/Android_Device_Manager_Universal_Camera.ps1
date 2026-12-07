@@ -616,27 +616,32 @@ function Set-CameraFillLight($Session,[bool]$Enable) {
     if($Session.Facing -ne 'front' -or -not (Safe-Serial $serial)){
         throw 'Screen Fill Light is available for a front-camera session.'
     }
+    $companion='local.adm.companion'
+    $fillPackage=if($Session.PSObject.Properties['FillPackage']){$Session.FillPackage}else{$script:fillPackage}
+    if($Enable -and (Run-Adb "-s $serial shell pm path $companion") -match '(?m)^package:'){$fillPackage=$companion}
+    $closeAction=if($fillPackage -eq $companion){"start -n $companion/.FillLightActivity --ez adm_stop true"}else{"force-stop $fillPackage"}
     if($Enable){
-        $package=Run-Adb "-s $serial shell pm path $script:fillPackage"
+        $Session | Add-Member -NotePropertyName FillPackage -NotePropertyValue $fillPackage -Force
+        $package=Run-Adb "-s $serial shell pm path $fillPackage"
         if($package -notmatch '(?m)^package:'){throw 'Build and install the optional Screen Fill Light helper on this phone first.'}
-        $result=Run-Adb "-s $serial shell am start -W -n $script:fillPackage/.FillLightActivity" 5500
+        $result=Run-Adb "-s $serial shell am start -W -n $fillPackage/.FillLightActivity" 5500
         if($result -notmatch '(?m)^Status:\s+ok\s*$'){throw 'Android did not confirm opening the Screen Fill Light.'}
         $deadline=[datetime]::UtcNow.AddSeconds(3)
         do{
             $visible=Run-Adb "-s $serial shell dumpsys window displays" 1200
-            if($visible -match '(?m)^\s*mCurrentFocus=.*local\.adm\.screenfill/'){break}
+            if($visible -match '(?m)^\s*mCurrentFocus=.*local\.adm\.(?:screenfill|companion)/(?:local\.adm\.(?:screenfill|companion))?\.FillLightActivity'){break}
             Start-Sleep -Milliseconds 125
         }while([datetime]::UtcNow -lt $deadline)
-        if($visible -notmatch '(?m)^\s*mCurrentFocus=.*local\.adm\.screenfill/'){
-            [void](Run-Adb "-s $serial shell am force-stop $script:fillPackage")
+        if($visible -notmatch '(?m)^\s*mCurrentFocus=.*local\.adm\.(?:screenfill|companion)/(?:local\.adm\.(?:screenfill|companion))?\.FillLightActivity'){
+            [void](Run-Adb "-s $serial shell am $closeAction")
             throw 'The white screen did not become visible. Unlock the phone and retry.'
         }
     }else{
-        $result=Run-Adb "-s $serial shell am force-stop $script:fillPackage"
+        $result=Run-Adb "-s $serial shell am $closeAction"
         if($null -eq $result){
             $alternate=Get-Target $Session.Device (Get-Connected)
             if($alternate -and $alternate.Serial -ne $serial -and (Safe-Serial $alternate.Serial)){
-                $result=Run-Adb "-s $($alternate.Serial) shell am force-stop $script:fillPackage"
+                $result=Run-Adb "-s $($alternate.Serial) shell am $closeAction"
             }
         }
         if($null -eq $result){throw 'Android did not confirm closing the helper. Tap the white phone display to close it.'}
@@ -651,7 +656,7 @@ function Update-CameraFillLight($Session) {
     $Session.FillChecked=$now
     $activities=Run-Adb "-s $($Session.Target.Serial) shell dumpsys activity activities" 1500
     if($activities -match '(?im)^\s*(?:topResumedActivity|mResumedActivity)\s*[:=]'){
-        $Session.FillOn=$activities -match '(?im)^\s*(?:topResumedActivity|mResumedActivity)\s*[:=].*local\.adm\.screenfill/'
+        $Session.FillOn=$activities -match '(?im)^\s*(?:topResumedActivity|mResumedActivity)\s*[:=].*local\.adm\.(?:screenfill|companion)/(?:local\.adm\.(?:screenfill|companion))?\.FillLightActivity'
     }
 }
 

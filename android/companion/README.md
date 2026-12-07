@@ -1,0 +1,5 @@
+# Build ADM Companion
+
+Use JDK 17, Python 3.10+, Android SDK Platform 35, and Android SDK Build Tools 35.0.0. Run `python scripts/build-companion.py --sdk PATH --jdk PATH --keystore PATH --alias NAME --output ADM-Companion.apk` from the repository. Omit `--store-pass` to let the signer prompt. For automation, use `--store-pass env:ADM_STORE_PASS` with a protected environment variable. The script compiles Java 8 bytecode, desugars it with D8, links resources with AAPT2, aligns the package, signs and verifies it.
+
+The preview APK uses a development signing identity. Official signing requires an owner-controlled key. Keep keystores and passwords outside the repository. Android allows an in-place update only with a compatible signing identity. The package is `local.adm.companion` and it coexists with `local.adm.screenfill`. A later release signed with a different key requires explicit migration. Android minimum API 27. There are no runtime dependencies other than the Android framework. INTERNET allows the loopback connection. The app has no server, analytics or background service.

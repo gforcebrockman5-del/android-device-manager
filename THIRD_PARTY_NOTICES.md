@@ -14,3 +14,5 @@ The candidate packages contain original ADM code and assets. Scrcpy, ADB, FFmpeg
 | Bionic-eye icon | Generated for ADM from an original prompt. Owner approval covers inclusion in the project release. |
 
 The old self-contained Windows bundle remains private. Republishing it would require a separate, exact-binary inventory and verification of license texts, notices, corresponding sources and any platform-tool restrictions. A URL to an upstream project alone does not establish redistribution compliance.
+
+Peripheral Manager uses the Python standard library and Tk. The X11 adapter loads the system libX11 and libXtst at runtime. Their binaries are supplied by the operating system. Windows input uses the system User32 library. The APK contains application code and assets and uses Android framework APIs. No OBS client or SDK is bundled.

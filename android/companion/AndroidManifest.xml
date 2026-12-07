@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.adm.companion"
+    android:versionCode="100" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:allowBackup="false" android:label="ADM Companion"
+        android:theme="@android:style/Theme.Material.NoActionBar" android:icon="@drawable/adm">
+        <activity android:name=".CompanionActivity" android:exported="true" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".FillLightActivity" android:exported="true"
+            android:excludeFromRecents="true" android:launchMode="singleTop" />
+    </application>
+</manifest>
