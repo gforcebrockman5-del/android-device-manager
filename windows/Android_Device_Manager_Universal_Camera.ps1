@@ -135,15 +135,7 @@ function Get-CameraSetting($Device,[string]$Facing) {
 }
 
 function Get-CameraTarget($Device,[string]$Connection) {
-    $connected=Get-Connected
-    if($Connection -eq 'USB'){
-        if($Device.USB){return $connected[[string]$Device.USB]}
-        return
-    }
-    if($Connection -eq 'WiFi'){
-        return Get-Target ([pscustomobject]@{USB='';WiFi=$Device.WiFi;Name=$Device.Name}) $connected -ConnectWifi
-    }
-    Get-Target $Device $connected -ConnectWifi
+    Get-Target $Device (Get-Connected) -ConnectWifi -Preference $Connection
 }
 
 function Get-CameraEffective($Device,[string]$Facing,$Setting,$Target) {

@@ -1,6 +1,7 @@
 # Release candidate validation
 
 The [Peripheral Expansion test report](docs/PERIPHERAL_TEST_REPORT.md) covers the newer v1.2 preview independently.
+See the [network topology checkpoint tests](docs/NETWORK_TEST_REPORT.md) for transport and hotspot coverage.
 
 ## Physical Android device on the Windows test host
 

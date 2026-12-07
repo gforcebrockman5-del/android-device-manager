@@ -21,6 +21,7 @@ payload = {
     "adm-peripheral-manager.py": "peripheral/manager.py",
     "input_backend.py": "peripheral/input_backend.py",
     "PERIPHERALS.md": "docs/PERIPHERALS.md",
+    "NETWORK_TRANSPORTS.md": "docs/NETWORK_TRANSPORTS.md",
 }
 checksums = []
 for name, source in payload.items():

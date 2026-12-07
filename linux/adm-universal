@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Android Device Manager Universal for Linux."""
 import argparse
+from collections import deque
 import json
+import ipaddress
+import shlex
+import uuid
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -66,7 +71,7 @@ def save(devices):
 
 
 def discover_wireless(device, profiles, online, allow_connect):
-    serial = device.get("usb")
+    serial = device.get("hardware_id") or device.get("usb")
     saved = device.get("wifi")
     if not serial or saved in online:
         return
@@ -87,62 +92,185 @@ def discover_wireless(device, profiles, online, allow_connect):
         if not allow_connect:
             return
         adb("connect", target, timeout=3)
-    if adb("-s", target, "shell", "getprop", "ro.serialno").strip() == serial:
+    if hardware_identity(target) == serial:
         online[target] = device["name"]
         return target
+
+
+def hardware_identity(serial):
+    for prop in ("ro.serialno", "ro.boot.serialno"):
+        try:
+            value = adb("-s", serial, "shell", "getprop", prop, timeout=2).strip()
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return None
+        if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{3,127}", value)
+                and not re.fullmatch(r"unknown|undefined|null|none|0+|0123456789abcdef", value, re.I)):
+            return value
+    return None
+
+
+def android_addresses(raw):
+    for name, address, details in re.findall(r"(?m)^\d+:[ \t]+([^ :@]+)(?:@\S+)?[ \t]+inet6?[ \t]+([^\s]+/\d+)(.*)$", raw):
+        if re.match(r"^(lo$|rmnet|ccmni|pdp|wwan|v4-rmnet)", name):
+            continue
+        if re.search(r"\b(?:deprecated|tentative|dadfailed)\b", details):
+            continue
+        try:
+            endpoint = ipaddress.ip_interface(address)
+        except ValueError:
+            continue
+        if not any((endpoint.ip.is_loopback, endpoint.ip.is_link_local,
+                    endpoint.ip.is_multicast, endpoint.ip.is_unspecified)):
+            yield name, endpoint
+
+
+def pc_addresses():
+    raw = subprocess.run(["ip", "-j", "addr", "show", "up"], check=True, timeout=3,
+                         capture_output=True, text=True).stdout
+    return [(link["ifname"], ipaddress.ip_interface(f"{address['local']}/{address['prefixlen']}"))
+            for link in json.loads(raw) if link["ifname"] != "lo"
+            for address in link.get("addr_info", []) if address.get("scope") == "global"]
+
+
+def reachable_addresses(raw, host):
+    for name, address in android_addresses(raw):
+        for _, pc in host:
+            if address.ip in pc.network:
+                kind = next((kind for prefix, kind in (
+                    (("swlan", "ap", "softap"), "Android-hosted hotspot"),
+                    (("rndis", "usb"), "USB tethering"), (("eth",), "Ethernet"),
+                    (("tun", "tap", "wg"), "VPN"), (("wlan",), "Shared Wi-Fi"))
+                    if name.startswith(prefix)), None)
+                yield name, address, pc, f"{kind} (inferred)" if kind else "Unknown network"
+                break
+
+
+def network_candidates(serial):
+    raw = adb("-s", serial, "shell", "ip", "-o", "addr", "show", "scope", "global", timeout=3)
+    return list(reachable_addresses(raw, pc_addresses()))
+
+
+def format_endpoint(address, port):
+    return f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
+
+
+def learn_identity(device, profiles, online):
+    usb = device.get("usb")
+    if not usb or usb not in online or wireless(usb):
+        return
+    actual = hardware_identity(usb)
+    if not actual or (device.get("hardware_id") and device["hardware_id"] != actual):
+        return
+    if any(other is not device and other.get("hardware_id") == actual for other in profiles):
+        return
+    if any(other != usb and not wireless(other) and hardware_identity(other) == actual for other in online):
+        return
+    previous = dict(device)
+    device.setdefault("id", uuid.uuid4().hex)
+    device.setdefault("peripheral_profile_id", usb or device["name"])
+    device.setdefault("hardware_id", actual)
+    if previous != device:
+        try:
+            save(profiles)
+        except OSError:
+            device.clear()
+            device.update(previous)
+            raise
+
+
+def verified_aliases(device, profiles, online):
+    expected = device.get("hardware_id")
+    if not expected or any(other is not device and other.get("hardware_id") == expected for other in profiles):
+        return []
+    if sum(hardware_identity(serial) == expected for serial in online if not wireless(serial)) > 1:
+        return []
+    aliases = [serial for serial in online if wireless(serial) and not any(
+        other is not device and other.get("wifi") == serial for other in profiles)
+        and hardware_identity(serial) == expected]
+    return [serial for serial in aliases if serial == device.get("wifi")] if len(aliases) > 1 else aliases
+
+
+def connect_verified(device, profiles, endpoint, expected):
+    if (not expected or not re.fullmatch(r"(?:[\w.-]+|\[[0-9a-fA-F:]+\]):\d{1,5}", endpoint)
+            or not 1 <= int(endpoint.rpartition(":")[2]) <= 65535):
+        return
+    if any(other is not device and other.get("wifi") == endpoint for other in profiles):
+        raise RuntimeError("The address belongs to another saved profile. Use Merge verified profiles.")
+    adb("connect", endpoint, timeout=4)
+    if hardware_identity(endpoint) != expected:
+        return
+    remember_endpoint(device, profiles, endpoint, expected)
+    return endpoint
+
+
+def remember_endpoint(device, profiles, endpoint, expected):
+    previous = dict(device)
+    device.update(wifi=endpoint, hardware_id=expected)
+    try:
+        save(profiles)
+    except OSError:
+        device.clear()
+        device.update(previous)
+        raise
 
 
 def address_from_usb(device, online):
     serial = device.get("usb")
     saved = device.get("wifi") or ""
-    endpoint = re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]{1,5})", saved)
+    endpoint = re.search(r":(\d{1,5})$", saved)
     if not serial or serial not in online or wireless(serial) or not endpoint or not 1 <= int(endpoint[1]) <= 65535:
         return
-    addresses = adb("-s", serial, "shell", "ip", "-o", "-4", "addr", "show", "scope", "global", timeout=2)
-    wifi_ips = re.findall(r"^\d+:\s+wlan\d+\s+inet\s+((?:[0-9]{1,3}\.){3}[0-9]{1,3})/\d+\b", addresses, re.MULTILINE)
-    if len(wifi_ips) == 1:
-        return f"{wifi_ips[0]}:{endpoint[1]}"
+    family = 6 if saved.startswith("[") else 4
+    candidates = [row for row in network_candidates(serial) if row[1].version == family]
+    if len(candidates) == 1:
+        return format_endpoint(candidates[0][1].ip, int(endpoint[1]))
 
 
 def refresh_wireless(device, profiles, online, allow_connect=True):
+    if not allow_connect:
+        return
     try:
         target = discover_wireless(device, profiles, online, allow_connect)
-    except (RuntimeError, subprocess.TimeoutExpired):
-        target = None
-    if target is None:
-        try:
-            target = address_from_usb(device, online)
-        except (RuntimeError, subprocess.TimeoutExpired):
+        if target and device.get("hardware_id") and hardware_identity(target) == device["hardware_id"]:
+            remember_endpoint(device, profiles, target, device["hardware_id"])
             return
-    saved = device.get("wifi")
-    if target is None or target == saved or any(
-        other is not device and other.get("wifi") == target for other in profiles
-    ):
+        candidate = address_from_usb(device, online)
+        if (candidate and candidate != device.get("wifi") and device.get("hardware_id")
+                and connect_verified(device, profiles, candidate, device["hardware_id"])):
+            online[candidate] = device["name"]
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         return
-    device["wifi"] = target
-    try:
-        save(profiles)
-    except OSError:
-        if saved is None:
-            device.pop("wifi")
-        else:
-            device["wifi"] = saved
-        raise
 
 
 def resolve(device, profiles, preference="Auto"):
     online = connected()
-    refresh_wireless(device, profiles, online, allow_connect=preference != "USB")
+    learn_identity(device, profiles, online)
+    if preference == "Auto":
+        preference = device.get("transport_preference", "Auto")
     usb, wifi = device.get("usb"), device.get("wifi")
-    if preference != "Wi-Fi" and usb in online:
+    expected = device.get("hardware_id")
+    usable = verified_aliases(device, profiles, online) if preference != "USB" else []
+    if len(usable) == 1 and wifi not in online and usable[0] != wifi:
+        wifi = usable[0]
+        remember_endpoint(device, profiles, wifi, expected)
+    if preference != "Wi-Fi" and usb in online and (not expected or hardware_identity(usb) == expected):
+        if preference == "Auto" and wifi and wifi not in online:
+            refresh_wireless(device, profiles, online)
         return usb
-    if preference != "USB" and wifi:
-        if wifi not in online and ":" in wifi:
-            adb("connect", wifi, timeout=6)
-            online = connected()
-        if wifi in online:
+    if preference != "USB":
+        if wifi in online and (not expected or hardware_identity(wifi) == expected):
             return wifi
-    raise RuntimeError("The requested device connection is unavailable.")
+        if usable:
+            return sorted(usable)[0]
+        refresh_wireless(device, profiles, online)
+        wifi = device.get("wifi")
+        if wifi in online and (not expected or hardware_identity(wifi) == expected):
+            return wifi
+        if wifi and ":" in wifi:
+            adb("connect", wifi, timeout=6)
+            if (hardware_identity(wifi) == expected if expected else wifi in connected()):
+                return wifi
+    raise RuntimeError("The requested authorized device transport is unavailable.")
 
 
 def camera_args(serial, facing, title, settings):
@@ -229,6 +357,7 @@ class Manager:
         self.devices = json.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else []
         self.sessions = []
         self.last_battery = 0
+        self.telemetry_history = {}
         self.device = tk.StringVar()
         self.session = tk.StringVar()
         self.status = tk.StringVar(value="Connect and authorize an Android phone, then choose Add device.")
@@ -261,7 +390,7 @@ class Manager:
         self.buttons(panel, 12, {"Screen fill light": self.fill, "Rear torch": self.toggle_torch,
                                  "Record / stop MKV": self.record,
                                  "Stop camera": self.stop_session})
-        self.buttons(panel, 13, {"Peripheral Manager": self.peripherals})
+        self.buttons(panel, 13, {"Peripheral Manager": self.peripherals, "Transport tools": self.transport_tools})
         for index, variable in enumerate((self.stats, self.battery, self.status), 14):
             ttk.Label(panel, textvariable=variable, wraplength=600).grid(
                 row=index, column=0, columnspan=2, sticky="w", pady=4)
@@ -313,9 +442,21 @@ class Manager:
         if not devices:
             raise RuntimeError("No authorized devices. Check USB debugging or connect with ADB discovery.")
         for profile in self.devices:
-            refresh_wireless(profile, self.devices, devices)
+            learn_identity(profile, self.devices, devices)
         used = {profile.get(key) for profile in self.devices for key in ("usb", "wifi")}
-        options = [serial for serial in devices if serial not in used]
+        for profile in self.devices:
+            used.update(verified_aliases(profile, self.devices, devices))
+        options = []
+        known = set()
+        for serial in sorted(devices, key=wireless):
+            if serial in used:
+                continue
+            identity = hardware_identity(serial)
+            if wireless(serial) and identity in known:
+                continue
+            options.append(serial)
+            if identity:
+                known.add(identity)
         if not options:
             raise RuntimeError("No unregistered authorized devices.")
         lines = "\n".join(f"{i}. {devices[serial]} ({serial})" for i, serial in enumerate(options, 1))
@@ -329,7 +470,13 @@ class Manager:
         name = name.strip()
         if any(name == d["name"] or serial in (d.get("usb"), d.get("wifi")) for d in self.devices):
             raise RuntimeError("That name or device endpoint is already registered.")
-        self.devices.append({"name": name, "wifi" if wireless(serial) else "usb": serial})
+        device = {"name": name, "id": uuid.uuid4().hex,
+                  "wifi" if wireless(serial) else "usb": serial}
+        if not wireless(serial):
+            identity = hardware_identity(serial)
+            if identity and not any(profile.get("hardware_id") == identity for profile in self.devices):
+                device["hardware_id"] = identity
+        self.devices.append(device)
         save(self.devices)
         self.device.set(name)
         self.refresh_devices()
@@ -349,6 +496,11 @@ class Manager:
         if any(device is not other and any(value and value in (other.get("usb"), other.get("wifi"))
                for value in endpoints.values()) for other in self.devices):
             raise ValueError("That endpoint is already registered.")
+        if device.get("hardware_id") and any(
+            value in connected() and hardware_identity(value) != device["hardware_id"]
+            for value in endpoints.values() if value
+        ):
+            raise ValueError("An online endpoint does not match this profile's hardware identity.")
         device.update(endpoints)
         save(self.devices)
 
@@ -368,6 +520,182 @@ class Manager:
             if not re.fullmatch(r"(?:[\w.-]+|\[[0-9a-fA-F:]+\]):\d{1,5}", endpoint):
                 raise ValueError("Enter an address in host:port format.")
             self.status.set(adb("connect", endpoint, timeout=6).strip())
+
+    def transport_tools(self):
+        device = self.selected_device()
+        panel = tk.Toplevel(self.root)
+        panel.title("Transport tools")
+        options = {
+            "Host ADB terminal": self.host_terminal, "Android device shell": lambda: self.device_shell(device),
+            "Connection diagnostics": lambda: self.transport_diagnostics(device),
+            "Wireless setup": lambda: self.setup_wireless(device),
+            "Preferred transport": lambda: self.transport_preference(device),
+            "Merge verified profiles": lambda: self.merge_transports(device)
+        }
+        for name, action in options.items():
+            ttk.Button(panel, text=name, command=lambda callback=action: self.run(callback)).pack(fill="x", padx=12, pady=4)
+
+    def host_terminal(self):
+        panel = tk.Toplevel(self.root)
+        panel.title("PC · Host ADB Terminal")
+        ttk.Label(panel, text="PC commands: devices, connect, pair, disconnect, mdns. Select a target with -s when needed.").pack()
+        command = ttk.Entry(panel, width=78)
+        command.pack(fill="x")
+        output = tk.Text(panel, width=78, height=16, state="disabled")
+        output.pack(fill="both", expand=True)
+
+        def run(_event=None):
+            try:
+                args = shlex.split(command.get())
+                if args and args[0] == "adb":
+                    args = args[1:]
+                if not args:
+                    return
+                if args[0] not in {"devices", "connect", "pair", "disconnect", "mdns", "-s"}:
+                    raise ValueError("Use the Android Device Shell for commands run directly on the phone.")
+                if args[0] == "pair" and len(args) < 3:
+                    raise ValueError("Use adb pair ADDRESS:PORT CODE.")
+                result = adb(*args, timeout=8)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                result = str(error)
+            finally:
+                command.delete(0, "end")
+            output.configure(state="normal")
+            output.insert("end", result.rstrip() + "\n")
+            output.configure(state="disabled")
+            output.see("end")
+        command.bind("<Return>", run)
+        ttk.Button(panel, text="Run on PC", command=run).pack()
+        command.focus_set()
+
+    def device_shell(self, device):
+        serial = resolve(device, self.devices)
+        terminal = next((path for name in ("x-terminal-emulator", "konsole", "xterm", "xfce4-terminal", "gnome-terminal")
+                         if (path := shutil.which(name))), None)
+        if not terminal:
+            raise RuntimeError(f"No supported terminal was found. Run adb -s {serial} shell from your system terminal.")
+        flag = "--" if Path(terminal).name == "gnome-terminal" else "-e"
+        print(f"Opening Android device shell for {device['name']}. Run host adb commands in the host terminal.")
+        subprocess.Popen([terminal, flag, "adb", "-s", serial, "shell"])
+
+    def transport_preference(self, device):
+        value = simpledialog.askstring("Preferred transport", "Enter Auto, USB, or Wi-Fi",
+                                       initialvalue=device.get("transport_preference", "Auto"), parent=self.root)
+        if value in {"Auto", "USB", "Wi-Fi"}:
+            device["transport_preference"] = value
+            save(self.devices)
+
+    def transport_diagnostics(self, device):
+        lines = [adb("devices", "-l"), adb("mdns", "services"),
+                 "PC interfaces: " + ", ".join(f"{name} {ip}" for name, ip in pc_addresses()),
+                 "Preference: " + device.get("transport_preference", "Auto")]
+        try:
+            selected = resolve(device, self.devices)
+        except RuntimeError:
+            selected = None
+        count = 0
+        if selected:
+            lines.append("New operations: " + ("Wi-Fi" if wireless(selected) else "USB"))
+            lines.append("Hardware identity readable: " + str(bool(hardware_identity(selected))))
+            for name, address, pc, kind in network_candidates(selected):
+                lines.append(f"{name} {address} matches PC {pc} · {kind}")
+                count += 1
+        panel = tk.Toplevel(self.root)
+        panel.title("Connection diagnostics")
+        report = tk.Text(panel, width=84, height=22)
+        report.insert("1.0", "\n".join(lines))
+        report.configure(state="disabled")
+        report.pack(fill="both", expand=True)
+
+        def export():
+            path = filedialog.asksaveasfilename(parent=panel, defaultextension=".txt")
+            if path:
+                mode = "Wi-Fi" if selected and wireless(selected) else "USB" if selected else "Offline"
+                Path(path).write_text(f"Transport: {mode}\nSame-subnet candidates: {count}\n", encoding="utf-8")
+        ttk.Button(panel, text="Export sanitized summary", command=lambda: self.run(export)).pack()
+        endpoint = device.get("wifi") or ""
+        configured = re.fullmatch(r"(?:([\w.-]+)|\[([0-9a-fA-F:]+)\]):(\d{1,5})", endpoint)
+        if configured and 1 <= int(configured[3]) <= 65535:
+            def probe():
+                try:
+                    with socket.create_connection((configured[1] or configured[2], int(configured[3])), timeout=1):
+                        state = "reachable; hardware identity is a separate check"
+                except OSError:
+                    state = "unreachable"
+                messagebox.showinfo("Saved ADB endpoint", f"TCP port {state}.", parent=panel)
+            ttk.Button(panel, text="Probe saved TCP port", command=probe).pack()
+
+    def setup_wireless(self, device):
+        online = connected()
+        learn_identity(device, self.devices, online)
+        expected = device.get("hardware_id")
+        action = simpledialog.askstring("Wireless setup", "Enter paired, legacy, or usb (switch adbd back to USB).", parent=self.root)
+        if action == "paired":
+            services = adb("mdns", "services")
+            addresses = [match[1] for line in services.splitlines() if expected and
+                         (match := re.fullmatch(rf"adb-{re.escape(expected)}-\S+\s+_adb-tls-connect\._tcp\.?\s+(\S+)", line.strip(), re.I))]
+            address = simpledialog.askstring("Wireless Debugging", "Confirm the already paired connection address:port.",
+                                             initialvalue=addresses[0] if len(addresses) == 1 else "", parent=self.root)
+            if address:
+                if not connect_verified(device, self.devices, address.strip(), expected):
+                    raise RuntimeError("The endpoint identity could not be verified. Confirm pairing and first connect USB.")
+                self.status.set("Verified Wireless Debugging transport saved.")
+        elif action == "legacy":
+            usb = device.get("usb")
+            if usb not in online or not expected or hardware_identity(usb) != expected:
+                raise RuntimeError("Connect the verified USB transport before enabling legacy ADB.")
+            addresses = [row for row in network_candidates(usb) if row[1].version == 4]
+            if not addresses:
+                raise RuntimeError("No Android IPv4 address matches an active PC subnet.")
+            options = "\n".join(f"{i}. {row[1].ip} · {row[3]}" for i, row in enumerate(addresses, 1))
+            number = simpledialog.askinteger("Choose Android address", options, minvalue=1, maxvalue=len(addresses), parent=self.root)
+            if number and messagebox.askyesno("Enable legacy ADB?", "Legacy ADB authorizes the host but is unencrypted. Use a trusted network. Restarting adbd can interrupt device sessions.", parent=self.root):
+                adb("-s", usb, "tcpip", "5555")
+                time.sleep(1)
+                endpoint = format_endpoint(addresses[number - 1][1].ip, 5555)
+                if not connect_verified(device, self.devices, endpoint, expected):
+                    raise RuntimeError("Connection unverified. Profile preserved. Legacy ADB may still be listening.")
+                self.status.set("Verified wireless transport saved. USB can now be removed.")
+        elif action == "usb":
+            endpoint = device.get("wifi", "")
+            if not endpoint.endswith(":5555") or not expected or hardware_identity(endpoint) != expected:
+                raise RuntimeError("No verified legacy wireless endpoint is connected.")
+            if messagebox.askyesno("Return to USB?", "This can end active wireless sessions. Switch adbd to USB?", parent=self.root):
+                adb("-s", endpoint, "usb")
+                self.status.set("Asked Android to return to USB mode.")
+
+    def merge_transports(self, keep):
+        other_name = simpledialog.askstring("Merge verified profiles", "Enter the exact name of the profile to merge into the selected profile.", parent=self.root)
+        other = next((d for d in self.devices if d is not keep and d["name"] == other_name), None)
+        if not other:
+            return
+        online = connected()
+        endpoints = [next((d.get(k) for k in ("usb", "wifi") if d.get(k) in online), None)
+                     for d in (keep, other)]
+        ids = [hardware_identity(endpoint) if endpoint else None for endpoint in endpoints]
+        if not ids[0] or ids[0] != ids[1] or wireless(endpoints[0]) == wireless(endpoints[1]):
+            raise RuntimeError("Both distinct endpoints must be online with the same verified hardware identity.")
+        if any(keep.get(k) and other.get(k) and keep[k] != other[k] for k in ("usb", "wifi")):
+            raise RuntimeError("Conflicting endpoints. Clear the unwanted endpoint before merging.")
+        if messagebox.askyesno("Merge profiles", f"Keep the name, camera, and peripheral settings of {keep['name']}? The original profiles will be written to the registry backup.", parent=self.root):
+            if CONFIG.exists():
+                shutil.copyfile(CONFIG, CONFIG.with_name(f"{CONFIG.name}.merge-{uuid.uuid4().hex}.bak"))
+            prior = dict(keep)
+            old_profiles = self.devices.copy()
+            keep.setdefault("peripheral_profile_id", keep.get("usb") or keep["name"])
+            for key in ("usb", "wifi"):
+                if not keep.get(key) and other.get(key):
+                    keep[key] = other[key]
+            keep["hardware_id"] = ids[0]
+            self.devices.remove(other)
+            try:
+                save(self.devices)
+            except OSError:
+                keep.clear()
+                keep.update(prior)
+                self.devices = old_profiles
+                raise
+            self.refresh_devices()
 
     def load_preset(self, _event=None):
         for variable, value in zip(self.settings, PRESETS[self.preset.get()]):
@@ -402,7 +730,7 @@ class Manager:
         adb_path = shutil.which("adb")
         if not entry.is_file() or not adb_path:
             raise RuntimeError("Peripheral Manager or ADB is unavailable.")
-        identity = device.get("usb") or device["name"]
+        identity = device.get("peripheral_profile_id") or device.get("usb") or device["name"]
         subprocess.Popen([sys.executable, str(entry), "--adb", adb_path, "--serial", serial,
                           "--name", device["name"], "--profile-id", identity])
 
@@ -530,6 +858,17 @@ class Manager:
         level = re.search(r"^\s*level:\s*(\d+)", raw, re.M)
         temp = re.search(r"^\s*temperature:\s*(-?\d+)", raw, re.M)
         status = re.search(r"^\s*status:\s*(\d+)", raw, re.M)
+        voltage = re.search(r"^\s*voltage:\s*(\d+)", raw, re.M)
+        charge = re.search(r"^\s*Charge counter:\s*(\d+)", raw, re.M)
+        profile = next((d for d in self.devices if session.title in
+                        (f"{d['name']} Rear Camera", f"{d['name']} Front Camera")), None)
+        if profile:
+            identity = profile.get("id") or profile.get("usb") or profile["name"]
+            history = self.telemetry_history.setdefault(identity, deque(maxlen=720))
+            source = tuple(re.findall(r"(?im)^\s*(?:AC|USB|Wireless|Dock) powered:\s*(?:true|false)", raw))
+            history.append((time.time(), level[1] if level else None, temp[1] if temp else None,
+                            voltage[1] if voltage else None, charge[1] if charge else None,
+                            status[1] if status else None, source))
         state = {"2": "Charging", "3": "Discharging", "4": "Not charging", "5": "Full"}
         self.battery.set(" | ".join((
             "Wi-Fi" if wireless(session.serial) else "USB",

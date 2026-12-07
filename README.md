@@ -8,6 +8,8 @@ ADM gives retired Android hardware a second job. It began as a way to use a OneP
 
 The optional [ADM Companion preview](docs/PERIPHERALS.md) adds a trackpad, numeric keypad, macro pad, basic absolute pointer, stream hotkeys, fill light and battery measurements. Camera, mirroring and File Manager continue to use the existing ADB and scrcpy workflow.
 
+See [network transport setup](docs/NETWORK_TRANSPORTS.md) to connect over a phone-hosted hotspot, choose a preferred transport, or merge older verified duplicate profiles.
+
 | | Windows | Arch Linux and CachyOS |
 |---|---|---|
 | Interface | Console dashboard and WinForms companions | Tk device, camera and file-management windows |
