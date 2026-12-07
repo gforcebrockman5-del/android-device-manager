@@ -20,11 +20,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from input_backend import WINDOWS_KEYS, native_input
+from component import mark_ready, version
+from gamepad_backend import VirtualController
 
 PACKAGE = "local.adm.companion"
-VERSION = 1
+VERSION = version()["protocol"]
 PORT_RANGE = range(1024, 65536)
-MODES = {"Trackpad", "Numeric Keypad", "Macro Pad", "Drawing Tablet", "Stream Control", "Device Telemetry"}
+MODES = {"Trackpad", "Numeric Keypad", "Macro Pad", "Drawing Tablet", "Stream Control", "Device Telemetry", "Virtual Gamepad"}
 KEYPAD = {f"KP{n}" for n in range(10)} | {
     "KPDECIMAL", "KPENTER", "KPPLUS", "KPMINUS", "KPMULT", "KPDIV", "BACKSPACE", "NUMLOCK"
 }
@@ -63,6 +65,7 @@ class Session:
         self.status = "Waiting for the phone"
         self.telemetry = {}
         self.backend = None
+        self.controller = None
         self.held = set()
         self.remote_port = None
         self.connection = None
@@ -101,9 +104,12 @@ class Session:
             self.connection = connection
             self.status = "Connected · choose a mode on the phone"
             return {"type": "ready", "version": VERSION, "pc": socket.gethostname()[:64],
-                    "macros": list(self.macros)}
+                    "macros": list(self.macros), "gamepad": sys.platform.startswith("linux")}
 
     def release(self):
+        if self.controller:
+            self.controller.close()
+            self.controller = None
         if self.backend:
             for button in tuple(self.held):
                 try:
@@ -136,11 +142,16 @@ class Session:
                     raise OSError("Unable to release the previous mode's input.")
                 self.mode = ""
                 self.telemetry = {}
-                if mode and mode != "Device Telemetry" and self.backend is None:
+                if mode == "Virtual Gamepad":
+                    self.controller = VirtualController()
+                elif mode and mode != "Device Telemetry" and self.backend is None:
                     self.backend = native_input()
                 self.mode = mode
                 self.status = f"Active · {mode}" if mode else "Connected · idle"
                 return {"type": "mode", "mode": mode}
+            if self.mode == "Virtual Gamepad" and kind == "gamepad":
+                self.controller.report(message)
+                return
             if kind == "telemetry" and self.mode == "Device Telemetry":
                 names = {"percent", "millivolts", "temperature_tenths_c", "current_ua",
                          "average_current_ua", "charge_uah", "energy_nwh",
@@ -292,7 +303,7 @@ class Manager:
         self.emergency = threading.Event()
         self.hotkey_registered = threading.Event()
         self.root = tk.Tk()
-        self.root.title(f"ADM Peripheral Manager · {args.name}")
+        self.root.title(f"ADM Peripheral Manager · {args.name} · {version()['channel']}")
         self.root.minsize(520, 450)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Escape>", lambda event: self.stop())
@@ -464,6 +475,7 @@ def main():
     args = parser.parse_args()
     manager = Manager(args)
     signal.signal(signal.SIGTERM, lambda *_: manager.emergency.set())
+    mark_ready()
     manager.root.mainloop()
 
 

@@ -5,3 +5,5 @@ Keep the command and configuration contracts in ARCHITECTURE.md in sync with cha
 Companion work must preserve the foreground-only consent flow, loopback binding, bounded protocol frames, and release of held inputs on normal disconnect. Test with a recording backend before injecting native input.
 
 Verify transport aliases using authorized hardware evidence. Keep diagnostic fixtures synthetic. Leave active sessions pinned to their selected transports.
+
+Check actual scrcpy help before adding a Gaming Mode flag. Preserve the direction and consent boundaries around virtual input. Keep driver and runtime licensing distinct.

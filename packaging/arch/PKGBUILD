@@ -1,12 +1,12 @@
 pkgname=adm-universal
-pkgver=1.2.0
-pkgrel=1
+pkgver=@ADM_VERSION@
+pkgrel=@ADM_PKGREL@
 pkgdesc='Android device and scrcpy camera session manager'
 arch=('any')
 license=('Apache-2.0')
 depends=('python' 'tk' 'scrcpy' 'android-tools' 'coreutils' 'iproute2')
-optdepends=('android-udev: USB device rules' 'libxtst: peripheral input on X11')
-source=('adm-universal' 'adm-file-manager' 'adm-universal.desktop' 'adm-universal.png' 'LICENSE' 'INSTALL.md' 'THIRD_PARTY_NOTICES.md' 'adm-peripheral-manager.py' 'input_backend.py' 'PERIPHERALS.md' 'NETWORK_TRANSPORTS.md')
+optdepends=('android-udev: USB device rules' 'libxtst: peripheral input on X11' 'python-evdev: experimental virtual controller with authorized uinput access')
+source=('adm-universal' 'adm-file-manager' 'adm-universal.desktop' 'adm-universal.png' 'LICENSE' 'INSTALL.md' 'THIRD_PARTY_NOTICES.md' 'adm-peripheral-manager.py' 'input_backend.py' 'PERIPHERALS.md' 'NETWORK_TRANSPORTS.md' 'adm-version.json' 'component.py' 'gaming.py' 'gamepad_backend.py' 'GAMING.md')
 sha256sums=(
 @SHA256SUMS@
 )
@@ -23,4 +23,9 @@ package() {
     install -Dm644 "$srcdir/input_backend.py" "$pkgdir/usr/lib/adm-universal/peripheral/input_backend.py"
     install -Dm644 "$srcdir/PERIPHERALS.md" "$pkgdir/usr/share/doc/adm-universal/PERIPHERALS.md"
     install -Dm644 "$srcdir/NETWORK_TRANSPORTS.md" "$pkgdir/usr/share/doc/adm-universal/NETWORK_TRANSPORTS.md"
+    install -Dm644 "$srcdir/adm-version.json" "$pkgdir/usr/lib/adm-universal/adm-version.json"
+    install -Dm644 "$srcdir/component.py" "$pkgdir/usr/lib/adm-universal/peripheral/component.py"
+    install -Dm644 "$srcdir/gaming.py" "$pkgdir/usr/lib/adm-universal/peripheral/gaming.py"
+    install -Dm644 "$srcdir/gamepad_backend.py" "$pkgdir/usr/lib/adm-universal/peripheral/gamepad_backend.py"
+    install -Dm644 "$srcdir/GAMING.md" "$pkgdir/usr/share/doc/adm-universal/GAMING.md"
 }

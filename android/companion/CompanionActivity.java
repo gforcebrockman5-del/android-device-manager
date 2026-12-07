@@ -44,7 +44,7 @@ import java.util.concurrent.TimeUnit;
 
 public final class CompanionActivity extends Activity {
     private static final String[] MODES = {"Trackpad", "Numeric Keypad", "Macro Pad",
-        "Drawing Tablet", "Stream Control", "Device Telemetry"};
+        "Drawing Tablet", "Stream Control", "Device Telemetry", "Virtual Gamepad"};
     private static final int GREEN = 0xff58e2a9;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Link link;
@@ -52,6 +52,7 @@ public final class CompanionActivity extends Activity {
     private String pc = "";
     private String mode = "";
     private JSONArray macros = new JSONArray();
+    private boolean gamepadAvailable;
     private LinearLayout body;
     private TextView status;
     private long lastTap;
@@ -131,6 +132,7 @@ public final class CompanionActivity extends Activity {
     }
 
     private void home(String message) {
+        setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         mode = "";
         main.removeCallbacks(sample);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -151,7 +153,7 @@ public final class CompanionActivity extends Activity {
         } else if (link != null) add("Disconnect", () -> { disconnect(); home("Disconnected"); });
         for (String name : MODES) {
             Button control = button(name, () -> send(json("type", "mode", "mode", name)));
-            control.setEnabled(!pc.isEmpty());
+            control.setEnabled(!pc.isEmpty() && (!name.equals("Virtual Gamepad") || gamepadAvailable));
             body.addView(control);
         }
         add("Settings", this::settings);
@@ -181,7 +183,24 @@ public final class CompanionActivity extends Activity {
         accel.setChecked(accelerated);
         accel.setOnCheckedChangeListener((v, checked) -> { accelerated = checked; saveSettings(); });
         body.addView(accel);
+        gamepadSlider("Gamepad stick dead zone", "gamepad_deadzone", .12f, .01f, .0f, 40);
+        gamepadSlider("Gamepad stick sensitivity", "gamepad_sensitivity", 1f, .1f, .5f, 20);
         add("Return to menu", () -> home(pc.isEmpty() ? "Disconnected" : "Desktop connected"));
+    }
+
+    private void gamepadSlider(String title,String key,float defaultValue,float step,float minimum,int max) {
+        body.addView(label(title,15,Color.WHITE));
+        SeekBar slider=new SeekBar(this);
+        slider.setMax(max);
+        slider.setProgress(Math.round((getPreferences(MODE_PRIVATE).getFloat(key,defaultValue)-minimum)/step));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar,int value,boolean user) {
+                if(user)getPreferences(MODE_PRIVATE).edit().putFloat(key,minimum+step*value).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        body.addView(slider);
     }
 
     private void saveSettings() {
@@ -194,14 +213,22 @@ public final class CompanionActivity extends Activity {
         mode = name;
         main.removeCallbacks(sample);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        boolean surface = "Trackpad".equals(name) || "Drawing Tablet".equals(name);
+        boolean gamepad = "Virtual Gamepad".equals(name);
+        if(gamepad) setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        boolean surface = "Trackpad".equals(name) || "Drawing Tablet".equals(name) || gamepad;
         layout(name, !surface);
         status.setText(line("Active · " + name));
         LinearLayout toolbar = new LinearLayout(this);
         toolbar.addView(button("Return to menu", () -> send(json("type", "mode", "mode", ""))));
         toolbar.addView(button("Disconnect", () -> { disconnect(); home("Disconnected"); }));
         body.addView(toolbar);
-        if (surface) {
+        if (gamepad) {
+            float deadzone=getPreferences(MODE_PRIVATE).getFloat("gamepad_deadzone",.12f);
+            float speed=getPreferences(MODE_PRIVATE).getFloat("gamepad_sensitivity",1f);
+            body.addView(new GamepadView(this,deadzone,speed,(seq,axes,buttons,hat) ->
+                send(json("type","gamepad","seq",seq,"axes",axes,"buttons",buttons,"hat",hat))),
+                new LinearLayout.LayoutParams(-1,0,1));
+        } else if (surface) {
             boolean drawing = "Drawing Tablet".equals(name);
             View pad = new View(this);
             pad.setBackgroundColor(0xff07090a);
@@ -381,8 +408,9 @@ public final class CompanionActivity extends Activity {
     private void received(Link owner, JSONObject message) {
         if (link != owner) return;
         String type = message.optString("type");
-        if ("ready".equals(type) && message.optInt("version") == 1) {
+        if ("ready".equals(type) && message.optInt("version") == BuildInfo.PROTOCOL) {
             pc = message.optString("pc");
+            gamepadAvailable=message.optBoolean("gamepad",false);
             JSONArray labels = message.optJSONArray("macros");
             macros = labels == null ? new JSONArray() : labels;
             home("Desktop connected");
@@ -397,6 +425,7 @@ public final class CompanionActivity extends Activity {
         Link connection = link;
         link = null;
         pc = "";
+        gamepadAvailable=false;
         mode = "";
         main.removeCallbacks(sample);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -440,11 +469,11 @@ public final class CompanionActivity extends Activity {
                 socket.connect(new InetSocketAddress("127.0.0.1", localPort), 2500);
                 socket.setTcpNoDelay(true);
                 BufferedOutputStream output = new BufferedOutputStream(socket.getOutputStream());
-                write(output, json("type", "hello", "version", 1, "code", code));
+                write(output, json("type", "hello", "version", BuildInfo.PROTOCOL, "code", code));
                 socket.setSoTimeout(4000);
                 BufferedInputStream input = new BufferedInputStream(socket.getInputStream());
                 JSONObject first = frame(input);
-                if (!"ready".equals(first.optString("type")) || first.optInt("version") != 1) throw new IOException("Invalid greeting");
+                if (!"ready".equals(first.optString("type")) || first.optInt("version") != BuildInfo.PROTOCOL) throw new IOException("Invalid greeting");
                 socket.setSoTimeout(0);
                 main.post(() -> received(this, first));
                 new Thread(() -> pump(output), "ADM session writer").start();

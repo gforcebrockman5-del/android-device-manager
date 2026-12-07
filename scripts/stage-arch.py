@@ -2,6 +2,7 @@
 """Stage the local sources and checksummed PKGBUILD for makepkg."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import shutil
 
@@ -22,6 +23,11 @@ payload = {
     "input_backend.py": "peripheral/input_backend.py",
     "PERIPHERALS.md": "docs/PERIPHERALS.md",
     "NETWORK_TRANSPORTS.md": "docs/NETWORK_TRANSPORTS.md",
+    "adm-version.json": "adm-version.json",
+    "component.py": "peripheral/component.py",
+    "gaming.py": "peripheral/gaming.py",
+    "gamepad_backend.py": "peripheral/gamepad_backend.py",
+    "GAMING.md": "docs/GAMING.md",
 }
 checksums = []
 for name, source in payload.items():
@@ -29,7 +35,9 @@ for name, source in payload.items():
     (args.directory / name).write_bytes(data)
     checksums.append(f"    '{hashlib.sha256(data).hexdigest()}'")
 template = root / "packaging/arch/PKGBUILD"
+metadata = json.loads((root / "adm-version.json").read_text(encoding="utf-8"))
 (args.directory / "PKGBUILD").write_text(
-    template.read_text(encoding="utf-8").replace("@SHA256SUMS@", "\n".join(checksums)),
+    template.read_text(encoding="utf-8").replace("@SHA256SUMS@", "\n".join(checksums))
+    .replace("@ADM_VERSION@", metadata["universal"]).replace("@ADM_PKGREL@", str(metadata["arch_pkgrel"])),
     encoding="utf-8", newline="\n"
 )

@@ -2,6 +2,8 @@
 
 ## v1.2.0 development preview
 
+Adds app-local Python/Tk for Windows, component startup diagnostics, shared version metadata, Gaming Mode, and an experimental Linux Android-to-PC gamepad.
+
 Adds USB-verified physical identity, topology-aware same-subnet discovery, explicit wireless onboarding and merge tools, transport preferences, and distinct PC and Android terminals. Active operations retain their original ADB transport.
 
 Adds the optional ADM Companion and desktop Peripheral Manager. The preview uses an operator-entered code over ADB reverse. It includes Windows and X11 input adapters, macro profile import and export, a basic absolute pointer, stream hotkeys, foreground battery telemetry, and the new fill-light activity with legacy fallback.

@@ -2,6 +2,7 @@
 
 The [Peripheral Expansion test report](docs/PERIPHERAL_TEST_REPORT.md) covers the newer v1.2 preview independently.
 See the [network topology checkpoint tests](docs/NETWORK_TEST_REPORT.md) for transport and hotspot coverage.
+See the [deployment and gaming check](docs/GAMING_TEST_REPORT.md) for the Windows runtime, UHID, and virtual controller coverage.
 
 ## Physical Android device on the Windows test host
 

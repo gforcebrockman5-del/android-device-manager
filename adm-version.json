@@ -1,0 +1,10 @@
+{
+  "personal": "4.8",
+  "universal": "1.2.0",
+  "arch_pkgrel": 2,
+  "companion": "1.0",
+  "companion_code": 101,
+  "protocol": 1,
+  "channel": "preview",
+  "build": "deployment-gaming"
+}

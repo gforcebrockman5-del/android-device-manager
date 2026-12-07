@@ -22,6 +22,9 @@ from pathlib import Path
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "adm-universal/devices.json"
 HELPER = "local.adm.screenfill"
 COMPANION = "local.adm.companion"
+METADATA = Path("/usr/lib/adm-universal/adm-version.json")
+if not METADATA.is_file():
+    METADATA = Path(__file__).resolve().parents[1] / "adm-version.json"
 DECODER_ARGS = []
 PRESETS = {
     "Adaptive": ("Adaptive", "30", "Auto"),
@@ -365,7 +368,8 @@ class Manager:
         self.stats = tk.StringVar()
         self.settings = [tk.StringVar(value=value) for value in
                          ("1920x1080", "30", "8M", "h264", "0", "Auto")]
-        root.title("Android Device Manager Universal 1.2")
+        metadata = json.loads(METADATA.read_text("utf-8"))
+        root.title(f"Android Device Manager Universal {metadata['universal']} · {metadata['channel']}")
         root.columnconfigure(0, weight=1)
         panel = ttk.Frame(root, padding=14)
         panel.grid(sticky="nsew")
@@ -390,7 +394,8 @@ class Manager:
         self.buttons(panel, 12, {"Screen fill light": self.fill, "Rear torch": self.toggle_torch,
                                  "Record / stop MKV": self.record,
                                  "Stop camera": self.stop_session})
-        self.buttons(panel, 13, {"Peripheral Manager": self.peripherals, "Transport tools": self.transport_tools})
+        self.buttons(panel, 13, {"Peripheral Manager": self.peripherals, "Transport tools": self.transport_tools,
+                                 "Gaming · PC to Android": lambda: self.peripherals("gaming")})
         for index, variable in enumerate((self.stats, self.battery, self.status), 14):
             ttk.Label(panel, textvariable=variable, wraplength=600).grid(
                 row=index, column=0, columnspan=2, sticky="w", pady=4)
@@ -721,18 +726,34 @@ class Manager:
         device = self.selected_device()
         subprocess.Popen(["scrcpy", "-s", resolve(device, self.devices), *DECODER_ARGS, f"--window-title={device['name']}"])
 
-    def peripherals(self):
+    def peripherals(self, mode="manager"):
         device = self.selected_device()
         serial = resolve(device, self.devices)
-        installed = Path("/usr/lib/adm-universal/peripheral/manager.py")
-        source = Path(__file__).resolve().parents[1] / "peripheral/manager.py"
+        installed = Path("/usr/lib/adm-universal/peripheral/component.py")
+        source = Path(__file__).resolve().parents[1] / "peripheral/component.py"
         entry = installed if installed.is_file() else source
         adb_path = shutil.which("adb")
         if not entry.is_file() or not adb_path:
             raise RuntimeError("Peripheral Manager or ADB is unavailable.")
         identity = device.get("peripheral_profile_id") or device.get("usb") or device["name"]
-        subprocess.Popen([sys.executable, str(entry), "--adb", adb_path, "--serial", serial,
-                          "--name", device["name"], "--profile-id", identity])
+        arguments = [sys.executable, str(entry), mode, "--adb", adb_path, "--serial", serial,
+                     "--name", device["name"], "--profile-id", identity]
+        if mode == "gaming":
+            scrcpy = shutil.which("scrcpy")
+            if not scrcpy:
+                raise RuntimeError("Install scrcpy from your Linux package manager to use Gaming Mode.")
+            arguments += ["--scrcpy", scrcpy, "--transport", "Wi-Fi" if wireless(serial) else "USB"]
+        with tempfile.TemporaryDirectory(prefix="adm-start-") as directory:
+            ready = Path(directory) / "ready"
+            child = subprocess.Popen(arguments + ["--startup-file", str(ready)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 10
+            while child.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(.08)
+            if not ready.exists():
+                if child.poll() is None:
+                    child.terminate()
+                raise RuntimeError("The panel did not start. Check Python/Tk, scrcpy and the ADM startup log.")
 
     def files(self):
         available = connected()
@@ -904,7 +925,9 @@ class Manager:
 def main():
     global tk, filedialog, messagebox, simpledialog, ttk
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", action="version", version="Android Device Manager Universal 1.2")
+    metadata = json.loads(METADATA.read_text("utf-8"))
+    parser.add_argument("--version", action="version",
+                        version=f"Android Device Manager Universal {metadata['universal']} {metadata['channel']}")
     parser.add_argument("--software-decoding", action="store_true",
                         help="Disable hardware video decoding for virtual or unsupported GPUs.")
     if parser.parse_args().software_decoding:

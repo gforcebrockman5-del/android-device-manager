@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and sign ADM Companion with an owner-supplied keystore."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +19,7 @@ parser.add_argument("--store-pass", default=None, help="Optional apksigner passw
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 src = root/"android"/"companion"
+metadata = json.loads((root/"adm-version.json").read_text(encoding="utf-8"))
 tools = args.sdk/"build-tools"/"35.0.0"
 platform = args.sdk/"platforms"/"android-35"/"android.jar"
 exe = ".exe" if os.name == "nt" else ""
@@ -31,17 +33,21 @@ with tempfile.TemporaryDirectory(prefix="adm-apk-") as temporary:
     stage = Path(temporary)
     classes = stage/"classes"
     classes.mkdir()
+    constants = stage/"BuildInfo.java"
+    constants.write_text("package local.adm.companion; final class BuildInfo { static final int PROTOCOL = "
+                         + str(int(metadata["protocol"])) + "; }", encoding="utf-8")
     drawables = stage/"res"/"drawable"
     drawables.mkdir(parents=True)
     shutil.copyfile(root/"assets"/"adm.png", drawables/"adm.png")
     res = stage/"resources.zip"
     run(tools/("aapt2"+exe), "compile", "--dir", drawables.parent, "-o", res)
     run(javac, "-encoding", "UTF-8", "--release", "8", "-classpath", platform,
-        "-d", classes, *sorted(src.glob("*.java")))
+        "-d", classes, constants, *sorted(src.glob("*.java")))
     run(java, "-cp", tools/"lib"/"d8.jar", "com.android.tools.r8.D8", "--min-api", "27",
         "--lib", platform, "--output", stage, *sorted(classes.rglob("*.class")))
     unsigned = stage/"unsigned.apk"
-    run(tools/("aapt2"+exe), "link", "--manifest", src/"AndroidManifest.xml", "-I", platform, "-o", unsigned, res)
+    run(tools/("aapt2"+exe), "link", "--manifest", src/"AndroidManifest.xml", "-I", platform,
+        "--version-name", metadata["companion"], "--version-code", str(int(metadata["companion_code"])), "-o", unsigned, res)
     with zipfile.ZipFile(unsigned, "a", compression=zipfile.ZIP_DEFLATED) as apk:
         apk.write(stage/"classes.dex", "classes.dex")
     aligned = stage/"aligned.apk"

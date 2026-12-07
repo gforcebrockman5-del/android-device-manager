@@ -10,6 +10,8 @@ The optional [ADM Companion preview](docs/PERIPHERALS.md) adds a trackpad, numer
 
 See [network transport setup](docs/NETWORK_TRANSPORTS.md) to connect over a phone-hosted hotspot, choose a preferred transport, or merge older verified duplicate profiles.
 
+The [Gaming Mode preview](docs/GAMING.md) adds PC-to-Android UHID forwarding, controller-only sessions and separate gaming profiles. An experimental Linux Virtual Gamepad reverses the direction through the optional Companion.
+
 | | Windows | Arch Linux and CachyOS |
 |---|---|---|
 | Interface | Console dashboard and WinForms companions | Tk device, camera and file-management windows |
