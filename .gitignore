@@ -1,0 +1,27 @@
+# Generated and machine-local files
+/dist/
+/build/
+/release-assets/
+__pycache__/
+*.py[cod]
+*.exe
+*.dll
+*.apk
+*.log
+*.tmp
+*.bak
+*.mkv
+*.mp4
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+adbkey*
+.adb/
+.env
+.env.*
+local.properties
+devices.json
+adm-universal-devices.json
+*.file-manager.json

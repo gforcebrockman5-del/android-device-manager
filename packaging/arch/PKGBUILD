@@ -1,0 +1,22 @@
+pkgname=adm-universal
+pkgver=1.1.0
+pkgrel=1
+pkgdesc='Android device and scrcpy camera session manager'
+arch=('any')
+license=('Apache-2.0')
+depends=('python' 'tk' 'scrcpy' 'android-tools' 'coreutils')
+optdepends=('android-udev: USB device rules')
+source=('adm-universal' 'adm-file-manager' 'adm-universal.desktop' 'adm-universal.png' 'LICENSE' 'INSTALL.md' 'THIRD_PARTY_NOTICES.md')
+sha256sums=(
+@SHA256SUMS@
+)
+
+package() {
+    install -Dm755 "$srcdir/adm-universal" "$pkgdir/usr/bin/adm-universal"
+    install -Dm755 "$srcdir/adm-file-manager" "$pkgdir/usr/lib/adm-universal/adm-file-manager"
+    install -Dm644 "$srcdir/adm-universal.desktop" "$pkgdir/usr/share/applications/adm-universal.desktop"
+    install -Dm644 "$srcdir/adm-universal.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/adm-universal.png"
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/adm-universal/LICENSE"
+    install -Dm644 "$srcdir/INSTALL.md" "$pkgdir/usr/share/doc/adm-universal/INSTALL.md"
+    install -Dm644 "$srcdir/THIRD_PARTY_NOTICES.md" "$pkgdir/usr/share/doc/adm-universal/THIRD_PARTY_NOTICES.md"
+}

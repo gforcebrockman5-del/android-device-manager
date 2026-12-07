@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Android Device Manager Universal for Linux."""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "adm-universal/devices.json"
+HELPER = "local.adm.screenfill"
+DECODER_ARGS = []
+PRESETS = {
+    "Adaptive": ("Adaptive", "30", "Auto"),
+    "Studio": ("3840x2160", "30", "40M"),
+    "Gaming": ("1920x1080", "60", "20M"),
+    "Cinematic": ("3840x2160", "24", "40M"),
+    "Discord": ("1920x1080", "30", "8M"),
+    "Low Power": ("1280x720", "30", "5M"),
+}
+
+
+def adb(*args, timeout=5):
+    result = subprocess.run(["adb", *args], text=True, capture_output=True, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "ADB command failed.")
+    return result.stdout
+
+
+def connected():
+    devices = {}
+    for line in adb("devices", "-l").splitlines():
+        match = re.match(r"^(\S+)\s+device\b(.*)", line)
+        if match:
+            serial, details = match.groups()
+            model = re.search(r"\bmodel:(\S+)", details)
+            devices[serial] = model[1] if model else serial
+    return devices
+
+
+def wireless(serial):
+    return ":" in serial or "._adb-" in serial
+
+
+def save(devices):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    output = tempfile.NamedTemporaryFile(mode="w", dir=CONFIG.parent, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            json.dump(devices, output, indent=2)
+        if CONFIG.exists():
+            shutil.copyfile(CONFIG, CONFIG.with_suffix(".json.bak"))
+        temporary.replace(CONFIG)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+
+def discover_wireless(device, profiles, online, allow_connect):
+    serial = device.get("usb")
+    saved = device.get("wifi")
+    if not serial or saved in online:
+        return
+    pattern = rf"(adb-{re.escape(serial)}-[A-Za-z0-9-]+)\s+_adb-tls-connect\._tcp\.?\s+(\S+)"
+    matches = [match for line in adb("mdns", "services").splitlines()
+               if (match := re.fullmatch(pattern, line.strip(), re.IGNORECASE))]
+    if len(matches) != 1:
+        return
+    instance, endpoint = matches[0].groups()
+    service = f"{instance}._adb-tls-connect._tcp"
+    address = re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\]):([0-9]{1,5})", endpoint)
+    if not address or not 1 <= int(address[1]) <= 65535:
+        return
+    if any(other is not device and other.get("wifi") in (endpoint, service) for other in profiles):
+        return
+    target = service if service in online else endpoint
+    if target not in online:
+        if not allow_connect:
+            return
+        adb("connect", target, timeout=3)
+    if adb("-s", target, "shell", "getprop", "ro.serialno").strip() == serial:
+        online[target] = device["name"]
+        return target
+
+
+def address_from_usb(device, online):
+    serial = device.get("usb")
+    saved = device.get("wifi") or ""
+    endpoint = re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]{1,5})", saved)
+    if not serial or serial not in online or wireless(serial) or not endpoint or not 1 <= int(endpoint[1]) <= 65535:
+        return
+    addresses = adb("-s", serial, "shell", "ip", "-o", "-4", "addr", "show", "scope", "global", timeout=2)
+    wifi_ips = re.findall(r"^\d+:\s+wlan\d+\s+inet\s+((?:[0-9]{1,3}\.){3}[0-9]{1,3})/\d+\b", addresses, re.MULTILINE)
+    if len(wifi_ips) == 1:
+        return f"{wifi_ips[0]}:{endpoint[1]}"
+
+
+def refresh_wireless(device, profiles, online, allow_connect=True):
+    try:
+        target = discover_wireless(device, profiles, online, allow_connect)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        target = None
+    if target is None:
+        try:
+            target = address_from_usb(device, online)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return
+    saved = device.get("wifi")
+    if target is None or target == saved or any(
+        other is not device and other.get("wifi") == target for other in profiles
+    ):
+        return
+    device["wifi"] = target
+    try:
+        save(profiles)
+    except OSError:
+        if saved is None:
+            device.pop("wifi")
+        else:
+            device["wifi"] = saved
+        raise
+
+
+def resolve(device, profiles, preference="Auto"):
+    online = connected()
+    refresh_wireless(device, profiles, online, allow_connect=preference != "USB")
+    usb, wifi = device.get("usb"), device.get("wifi")
+    if preference != "Wi-Fi" and usb in online:
+        return usb
+    if preference != "USB" and wifi:
+        if wifi not in online and ":" in wifi:
+            adb("connect", wifi, timeout=6)
+            online = connected()
+        if wifi in online:
+            return wifi
+    raise RuntimeError("The requested device connection is unavailable.")
+
+
+def camera_args(serial, facing, title, settings):
+    size, fps, rate, codec, orientation, _ = settings
+    adaptive_size = "1920x1080" if wireless(serial) or facing == "front" else "3840x2160"
+    if not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", adaptive_size if size == "Adaptive" else size):
+        raise ValueError("Use a resolution such as 1920x1080 or select Adaptive.")
+    if not re.fullmatch(r"[1-9]\d{0,2}", fps):
+        raise ValueError("Enter a positive frame rate.")
+    if rate != "Auto" and not re.fullmatch(r"[1-9]\d{0,2}M", rate):
+        raise ValueError("Use a bitrate such as 15M or select Auto.")
+    if codec not in ("h264", "h265") or orientation not in ("0", "90", "180", "270"):
+        raise ValueError("Choose a supported codec and rotation.")
+    return [
+        "scrcpy", "-s", serial, *DECODER_ARGS, "--video-source=camera", f"--camera-facing={facing}",
+        f"--camera-size={adaptive_size if size == 'Adaptive' else size}",
+        f"--camera-fps={fps}", f"--video-bit-rate={('15M' if wireless(serial) else '40M') if rate == 'Auto' else rate}",
+        f"--video-codec={codec}", f"--capture-orientation={orientation}",
+        "--no-audio", "--print-fps", f"--window-title={title}",
+    ]
+
+
+@dataclass
+class Session:
+    process: subprocess.Popen
+    title: str
+    serial: str
+    facing: str
+    recording: Path | None
+    log: object
+    args: list
+    started: float = field(default_factory=time.monotonic)
+    cursor: int = 0
+    fps: str = "Waiting for video"
+    warning: str = ""
+    fill: bool = False
+    torch: bool = False
+
+    def info(self):
+        self.log.seek(self.cursor)
+        data = self.log.read()
+        self.cursor = self.log.tell()
+        for line in data.decode(errors="replace").splitlines():
+            if re.search(r"\b\d+ fps\b", line):
+                self.fps = line.rpartition("INFO: ")[2] or line
+            if match := re.search(r"Turn camera torch (on|off)\b", line):
+                self.torch = match[1] == "on"
+            if "ERROR:" in line or "WARN:" in line:
+                self.warning = line
+        seconds = int(time.monotonic() - self.started)
+        mode = f"Recording {self.recording.name}" if self.recording else "Preview"
+        return f"{self.title} | {mode} | {seconds}s | {self.fps}"
+
+    def light(self, enabled):
+        if enabled:
+            if "package:" not in adb("-s", self.serial, "shell", "pm", "path", HELPER):
+                raise RuntimeError("Build and install the optional Screen Fill Light helper on this phone first.")
+            result = adb("-s", self.serial, "shell", "am", "start", "-W", "-n",
+                         f"{HELPER}/.FillLightActivity", timeout=9)
+            if not re.search(r"^Status:\s+ok\s*$", result, re.M):
+                raise RuntimeError("Android did not confirm the fill-light activity.")
+        else:
+            adb("-s", self.serial, "shell", "am", "force-stop", HELPER)
+        self.fill = enabled
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGINT)
+            self.process.wait(timeout=8)
+
+
+class Manager:
+    def __init__(self, root):
+        self.root = root
+        self.devices = json.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else []
+        self.sessions = []
+        self.last_battery = 0
+        self.device = tk.StringVar()
+        self.session = tk.StringVar()
+        self.status = tk.StringVar(value="Connect and authorize an Android phone, then choose Add device.")
+        self.battery = tk.StringVar()
+        self.stats = tk.StringVar()
+        self.settings = [tk.StringVar(value=value) for value in
+                         ("1920x1080", "30", "8M", "h264", "0", "Auto")]
+        root.title("Android Device Manager Universal 1.1")
+        root.columnconfigure(0, weight=1)
+        panel = ttk.Frame(root, padding=14)
+        panel.grid(sticky="nsew")
+        panel.columnconfigure(1, weight=1)
+        self.selector = self.row(panel, 0, "Saved device", self.device, ())
+        self.selector.bind("<<ComboboxSelected>>", self.load_profile)
+        self.buttons(panel, 1, {"Add device": self.register, "Edit endpoints": self.edit,
+                                "Remove": self.remove, "ADB discovery": self.discovery})
+        self.buttons(panel, 2, {"Mirror screen": self.mirror, "Rear camera": lambda: self.start("back"),
+                                "Front camera": lambda: self.start("front"), "File Manager": self.files})
+        self.preset = tk.StringVar(value="Discord")
+        self.row(panel, 3, "Preset", self.preset, PRESETS).bind("<<ComboboxSelected>>", self.load_preset)
+        for index, (label, values) in enumerate((
+            ("Resolution", ("Adaptive", "3840x2160", "1920x1080", "1280x720")),
+            ("FPS", ("24", "30", "60")), ("Bitrate", ("Auto", "5M", "8M", "20M", "40M")),
+            ("Codec", ("h264", "h265")), ("Rotation", ("0", "90", "180", "270")),
+            ("Transport", ("Auto", "USB", "Wi-Fi")),
+        )):
+            self.row(panel, index + 4, label, self.settings[index], values, editable=index < 3)
+        self.buttons(panel, 10, {"Save profile": self.save_profile, "Camera modes": self.modes})
+        self.selection = self.row(panel, 11, "Camera session", self.session, ())
+        self.buttons(panel, 12, {"Screen fill light": self.fill, "Rear torch": self.toggle_torch,
+                                 "Record / stop MKV": self.record,
+                                 "Stop camera": self.stop_session})
+        for index, variable in enumerate((self.stats, self.battery, self.status), 13):
+            ttk.Label(panel, textvariable=variable, wraplength=600).grid(
+                row=index, column=0, columnspan=2, sticky="w", pady=4)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh_devices()
+        self.tick()
+
+    @staticmethod
+    def row(panel, row, label, variable, values, editable=False):
+        ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        choice = ttk.Combobox(panel, textvariable=variable, values=list(values),
+                              state="normal" if editable else "readonly")
+        choice.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=2)
+        return choice
+
+    def buttons(self, panel, row, actions):
+        group = ttk.Frame(panel)
+        group.grid(row=row, columnspan=2, sticky="w", pady=4)
+        for label, action in actions.items():
+            ttk.Button(group, text=label, command=lambda callback=action: self.run(callback)).pack(
+                side="left", padx=(0, 5))
+
+    def run(self, action):
+        try:
+            action()
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self.status.set(str(error))
+
+    def refresh_devices(self):
+        self.selector["values"] = [device["name"] for device in self.devices]
+        if self.device.get() not in self.selector["values"]:
+            self.device.set(self.devices[0]["name"] if self.devices else "")
+        self.load_profile()
+
+    def selected_device(self):
+        for device in self.devices:
+            if device["name"] == self.device.get():
+                return device
+        raise RuntimeError("Add or select a device first.")
+
+    def selected_session(self):
+        for session in self.sessions:
+            if session.title == self.session.get():
+                return session
+        raise RuntimeError("Start or select a camera session first.")
+
+    def register(self):
+        devices = connected()
+        if not devices:
+            raise RuntimeError("No authorized devices. Check USB debugging or connect with ADB discovery.")
+        for profile in self.devices:
+            refresh_wireless(profile, self.devices, devices)
+        used = {profile.get(key) for profile in self.devices for key in ("usb", "wifi")}
+        options = [serial for serial in devices if serial not in used]
+        if not options:
+            raise RuntimeError("No unregistered authorized devices.")
+        lines = "\n".join(f"{i}. {devices[serial]} ({serial})" for i, serial in enumerate(options, 1))
+        choice = simpledialog.askinteger("Add device", lines, minvalue=1, maxvalue=len(options), parent=self.root)
+        if choice is None:
+            return
+        serial = options[choice - 1]
+        name = simpledialog.askstring("Device name", "Name", initialvalue=devices[serial], parent=self.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if any(name == d["name"] or serial in (d.get("usb"), d.get("wifi")) for d in self.devices):
+            raise RuntimeError("That name or device endpoint is already registered.")
+        self.devices.append({"name": name, "wifi" if wireless(serial) else "usb": serial})
+        save(self.devices)
+        self.device.set(name)
+        self.refresh_devices()
+
+    def edit(self):
+        device = self.selected_device()
+        endpoints = {}
+        for key, label in (("usb", "USB serial"), ("wifi", "Wi-Fi host:port or connected ADB service")):
+            value = simpledialog.askstring("Edit endpoints", label, initialvalue=device.get(key, ""), parent=self.root)
+            if value is None:
+                return
+            endpoints[key] = value.strip()
+        if not any(endpoints.values()) or any(
+            value and not re.fullmatch(r"[\w.:%\[\]-]+", value) for value in endpoints.values()
+        ):
+            raise ValueError("Enter at least one valid endpoint.")
+        if any(device is not other and any(value and value in (other.get("usb"), other.get("wifi"))
+               for value in endpoints.values()) for other in self.devices):
+            raise ValueError("That endpoint is already registered.")
+        device.update(endpoints)
+        save(self.devices)
+
+    def remove(self):
+        device = self.selected_device()
+        if messagebox.askyesno("Remove device", f"Remove {device['name']} from saved devices?", parent=self.root):
+            self.devices.remove(device)
+            save(self.devices)
+            self.refresh_devices()
+
+    def discovery(self):
+        listing = adb("devices", "-l") + "\n" + adb("mdns", "services")
+        endpoint = simpledialog.askstring("ADB discovery", listing + "\nOptional authorized host:port to connect",
+                                          parent=self.root)
+        if endpoint:
+            endpoint = endpoint.strip()
+            if not re.fullmatch(r"(?:[\w.-]+|\[[0-9a-fA-F:]+\]):\d{1,5}", endpoint):
+                raise ValueError("Enter an address in host:port format.")
+            self.status.set(adb("connect", endpoint, timeout=6).strip())
+
+    def load_preset(self, _event=None):
+        for variable, value in zip(self.settings, PRESETS[self.preset.get()]):
+            variable.set(value)
+
+    def load_profile(self, _event=None):
+        if self.device.get():
+            defaults = ("1920x1080", "30", "8M", "h264", "0", "Auto")
+            for variable, value in zip(self.settings, self.selected_device().get("profile", defaults)):
+                variable.set(value)
+
+    def profile(self):
+        return tuple(variable.get().strip() for variable in self.settings)
+
+    def save_profile(self):
+        settings = self.profile()
+        camera_args("validation", "front", "Validation", settings)
+        self.selected_device()["profile"] = settings
+        save(self.devices)
+        self.status.set("Profile saved.")
+
+    def mirror(self):
+        device = self.selected_device()
+        subprocess.Popen(["scrcpy", "-s", resolve(device, self.devices), *DECODER_ARGS, f"--window-title={device['name']}"])
+
+    def files(self):
+        available = connected()
+        if self.device.get():
+            saved = self.selected_device()
+            try:
+                preferred = resolve(saved, self.devices)
+                available = {preferred: saved["name"], **{k: v for k, v in available.items() if k != preferred}}
+            except RuntimeError:
+                if not available:
+                    raise
+        if not available:
+            raise RuntimeError("No device has authorized ADB.")
+        devices = [{"serial": serial, "name": name, "transport": "Wi-Fi" if wireless(serial) else "USB"}
+                   for serial, name in available.items()]
+        companion = Path("/usr/lib/adm-universal/adm-file-manager")
+        nearby = Path(__file__).resolve().with_name("adm-file-manager")
+        subprocess.Popen([sys.executable, str(nearby if nearby.exists() else companion), json.dumps(devices)])
+
+    def modes(self):
+        serial = resolve(self.selected_device(), self.devices, self.settings[-1].get())
+        subprocess.Popen(["scrcpy", "-s", serial, "--list-camera-sizes"])
+        self.status.set("Camera modes were sent to the terminal that started the app.")
+
+    def start(self, facing, recording=None, replace=None, torch=None):
+        if replace:
+            title, serial, args = replace.title, replace.serial, replace.args
+            replace.info()
+            if torch is None:
+                torch = replace.torch
+            replace.stop()
+            self.reap()
+        else:
+            device = self.selected_device()
+            settings = self.profile()
+            serial = resolve(device, self.devices, settings[-1])
+            title = f"{device['name']} {'Front' if facing == 'front' else 'Rear'} Camera"
+            args = camera_args(serial, facing, title, settings)
+            if any(s.title == title for s in self.sessions):
+                raise RuntimeError("That camera is already running.")
+            if any(s.serial in (device.get("usb"), device.get("wifi")) for s in self.sessions):
+                if not messagebox.askyesno("Second camera", "This can interrupt the first camera. Continue?", parent=self.root):
+                    return
+        command = ["stdbuf", "-oL", "-eL", *args]
+        if torch:
+            command.append("--camera-torch")
+        if recording:
+            command += ["--record-format=mkv", f"--record={recording}"]
+        log = tempfile.TemporaryFile()
+        reader = None
+        try:
+            # Use a separate open file description so reading does not move the child's offset.
+            reader_fd = os.open(f"/proc/self/fd/{log.fileno()}", os.O_RDONLY)
+            reader = os.fdopen(reader_fd, "rb")
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        except OSError:
+            if reader:
+                reader.close()
+            raise
+        finally:
+            log.close()
+        self.sessions.append(Session(process, title, serial, facing, recording, reader, args, torch=bool(torch)))
+        self.session.set(title)
+        self.status.set("Starting camera.")
+
+    def fill(self):
+        session = self.selected_session()
+        if session.facing != "front":
+            raise RuntimeError("Screen fill light is available on every front-camera profile.")
+        session.light(not session.fill)
+        self.status.set(f"Screen fill light {'on' if session.fill else 'off'}.")
+
+    def toggle_torch(self):
+        session = self.selected_session()
+        if session.facing != "back":
+            raise RuntimeError("Select a rear-camera session to use the torch.")
+        if session.recording:
+            raise RuntimeError("During recording, use the scrcpy camera window's Alt+T or Alt+Shift+T shortcut.")
+        session.info()
+        enable = not session.torch
+        action = "on" if enable else "off"
+        if messagebox.askyesno("Rear torch", f"Turn the torch {action}? The camera will briefly restart.",
+                               parent=self.root):
+            self.start("back", replace=session, torch=enable)
+
+    def record(self):
+        session = self.selected_session()
+        recording = None
+        if not session.recording:
+            name = re.sub(r"[^\w .-]", "_", session.title)
+            path = filedialog.asksaveasfilename(
+                defaultextension=".mkv", initialfile=f"{name} {datetime.now():%Y-%m-%d_%H-%M-%S}.mkv",
+                filetypes=[("Matroska", "*.mkv")], parent=self.root)
+            if not path:
+                return
+            recording = Path(path)
+        if messagebox.askyesno("Restart camera", "The camera will briefly disconnect. Continue?", parent=self.root):
+            self.start(session.facing, recording, replace=session)
+
+    def stop_session(self):
+        self.selected_session().stop()
+        self.reap()
+
+    def reap(self):
+        for session in list(self.sessions):
+            if session.process.poll() is None:
+                continue
+            session.info()
+            if session.fill:
+                self.run(lambda: session.light(False))
+            session.log.close()
+            self.sessions.remove(session)
+            self.status.set(session.warning or f"Closed {session.title}")
+        titles = [session.title for session in self.sessions]
+        self.selection["values"] = titles
+        if self.session.get() not in titles:
+            self.session.set(titles[0] if titles else "")
+
+    def read_battery(self):
+        session = self.selected_session()
+        raw = adb("-s", session.serial, "shell", "dumpsys", "battery", timeout=2)
+        level = re.search(r"^\s*level:\s*(\d+)", raw, re.M)
+        temp = re.search(r"^\s*temperature:\s*(-?\d+)", raw, re.M)
+        status = re.search(r"^\s*status:\s*(\d+)", raw, re.M)
+        state = {"2": "Charging", "3": "Discharging", "4": "Not charging", "5": "Full"}
+        self.battery.set(" | ".join((
+            "Wi-Fi" if wireless(session.serial) else "USB",
+            f"Battery {level[1]}%" if level else "Battery N/A",
+            f"{int(temp[1]) / 10:.1f} °C" if temp else "Temperature N/A",
+            state.get(status[1], "Unknown") if status else "Unknown",
+        )))
+
+    def tick(self):
+        self.reap()
+        if self.session.get():
+            session = self.selected_session()
+            self.stats.set(f"{session.info()}\n{session.warning}".strip())
+            if time.monotonic() - self.last_battery >= 6:
+                try:
+                    self.read_battery()
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    self.battery.set("Battery telemetry unavailable.")
+                self.last_battery = time.monotonic()
+        else:
+            self.stats.set("")
+            self.battery.set("")
+        self.root.after(750, self.tick)
+
+    def close(self):
+        for session in list(self.sessions):
+            self.run(session.stop)
+        self.reap()
+        if not self.sessions:
+            self.root.destroy()
+
+
+def main():
+    global tk, filedialog, messagebox, simpledialog, ttk
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version="Android Device Manager Universal 1.1")
+    parser.add_argument("--software-decoding", action="store_true",
+                        help="Disable hardware video decoding for virtual or unsupported GPUs.")
+    if parser.parse_args().software_decoding:
+        DECODER_ARGS.append("--hwdec=disabled")
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+    root = tk.Tk()
+    try:
+        if missing := [binary for binary in ("adb", "scrcpy", "stdbuf") if not shutil.which(binary)]:
+            raise RuntimeError("Install " + ", ".join(missing) + " before starting the manager.")
+        Manager(root)
+        root.mainloop()
+    except (OSError, ValueError, RuntimeError) as error:
+        messagebox.showerror("Android Device Manager", str(error), parent=root)
+
+
+if __name__ == "__main__":
+    main()

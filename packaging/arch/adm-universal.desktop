@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Android Device Manager Universal
+Comment=Control Android screen and camera sessions
+Exec=adm-universal
+Icon=adm-universal
+Terminal=true
+Categories=Utility;

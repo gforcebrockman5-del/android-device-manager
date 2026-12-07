@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Android and local file management for Universal on Linux."""
+import concurrent.futures
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+
+PREFS = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "adm-universal/files.json"
+SHORTCUTS = ("/sdcard", "/sdcard/DCIM", "/sdcard/DCIM/Camera", "/sdcard/Download",
+             "/sdcard/Documents", "/sdcard/Pictures", "/sdcard/Movies", "/sdcard/Music",
+             "/sdcard/Pictures/Screenshots")
+
+
+def adb(serial, *arguments, cancel=None, timeout=10):
+    if not re.fullmatch(r"[A-Za-z0-9_.:%\[\]-]+", serial):
+        raise ValueError("Invalid Android endpoint.")
+    with subprocess.Popen(["adb", "-s", serial, *arguments], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as process:
+        start = time.monotonic()
+        while True:
+            if cancel and cancel.is_set():
+                process.terminate()
+                process.communicate()
+                raise InterruptedError("Transfer canceled.")
+            try:
+                output, errors = process.communicate(timeout=0.15)
+                break
+            except subprocess.TimeoutExpired:
+                if timeout and time.monotonic() - start >= timeout:
+                    process.kill()
+                    process.communicate()
+                    raise TimeoutError("ADB did not respond.")
+        if process.returncode:
+            raise RuntimeError((errors or output).decode("utf-8", "replace").strip() or "ADB failed.")
+        return output.decode("utf-8", "strict")
+
+
+def shell(serial, command, **kwargs):
+    return adb(serial, "shell", "-T", command, **kwargs)
+
+
+def join(remote, folder, name):
+    return (posixpath.join if remote else os.path.join)(folder, name)
+
+
+def entries(remote, path, serial):
+    if not remote:
+        return [(p.name, str(p), "Link" if p.is_symlink() else "Folder" if p.is_dir() else "File",
+                 p.lstat().st_size, int(p.lstat().st_mtime)) for p in Path(path).iterdir()]
+    command = (
+        f"cd -- {shlex.quote(path)} && [ -r . ] && [ -x . ] || exit 13; "
+        'for p in ./* ./.[!.]* ./..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; '
+        'm=$(stat -c "%f %s %Y" -- "$p") || exit $?; printf "%s\\000%s\\000" "${p#./}" "$m"; done'
+    )
+    parts = shell(serial, command).split("\0")
+    result = []
+    for name, metadata in zip(parts[0::2], parts[1::2]):
+        mode, size, date = metadata.split()
+        kind = {0x4000: "Folder", 0x8000: "File", 0xA000: "Link"}.get(int(mode, 16) & 0xF000, "Other")
+        result.append((name, join(True, path, name), kind, int(size), int(date)))
+    return result
+
+
+def exists(remote, serial, path):
+    if not remote:
+        return os.path.lexists(path)
+    quoted = shlex.quote(path)
+    return shell(serial, f"if [ -e {quoted} ] || [ -L {quoted} ]; then printf yes; fi") == "yes"
+
+
+def file_info(remote, serial, path, verify, canceled):
+    if remote:
+        quoted = shlex.quote(path)
+        size = int(shell(serial, f"stat -c %s -- {quoted}", cancel=canceled))
+        digest = shell(serial, f"sha256sum < {quoted}", cancel=canceled, timeout=0).split()[0] if verify else None
+    else:
+        size = os.path.getsize(path)
+        digest = None
+        if verify:
+            engine = hashlib.sha256()
+            with open(path, "rb") as stream:
+                for part in iter(lambda: stream.read(1024 * 1024), b""):
+                    if canceled.is_set():
+                        raise InterruptedError("Transfer canceled.")
+                    engine.update(part)
+            digest = engine.hexdigest()
+    return size, digest
+
+
+def transfer(job, canceled):
+    serial, push, source, destination, kind, verify, overwrite = job
+    path_module = posixpath if push else os.path
+    stage = path_module.join(path_module.dirname(destination), ".adm-transfer-" + uuid.uuid4().hex)
+    try:
+        source_info = file_info(not push, serial, source, verify, canceled) if kind == "File" else None
+        started = time.monotonic()
+        adb(serial, "push" if push else "pull", source, stage, cancel=canceled, timeout=0)
+        elapsed = time.monotonic() - started
+        if source_info and source_info != file_info(push, serial, stage, verify, canceled):
+            raise RuntimeError("The staged file did not match its source.")
+        if canceled.is_set():
+            raise InterruptedError("Transfer canceled.")
+        if push:
+            src, dst = shlex.quote(stage), shlex.quote(destination)
+            if overwrite:
+                shell(serial, f"if [ -d {dst} ] || [ -L {dst} ]; then exit 17; fi; mv -fT -- {src} {dst}")
+            else:
+                shell(serial, f"mv -nT -- {src} {dst} && [ ! -e {src} ]")
+        elif overwrite:
+            if os.path.islink(destination) or os.path.isdir(destination):
+                raise RuntimeError("Destination became a link or directory.")
+            os.replace(stage, destination)
+        else:
+            # GNU mv checks the final destination atomically on supported Linux filesystems.
+            subprocess.run(["mv", "-nT", "--", stage, destination], check=True)
+            if os.path.lexists(stage):
+                raise FileExistsError(destination)
+        state = "SHA-256 verified" if source_info and verify else "Size checked" if source_info else "ADB completed"
+        rate = source_info[0] / max(elapsed, 0.001) / (1024 * 1024) if source_info else None
+        return state, f"{rate:.2f} MiB/s" if rate is not None else ""
+    except InterruptedError as error:
+        return "Canceled", f"{error} Staging path: {stage}"
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        return "Failed", f"{error} Staging path: {stage}"
+
+
+class Browser:
+    def __init__(self, app, parent, remote):
+        self.app, self.remote = app, remote
+        self.current = ""
+        self.history, self.index, self.items = [], -1, {}
+        self.rows = []
+        self.reverse = False
+        self.path, self.filter = tk.StringVar(), tk.StringVar()
+        self.path_entry = ttk.Entry(parent, textvariable=self.path)
+        self.path_entry.pack(fill="x")
+        self.path_entry.bind("<Return>", lambda _: app.safe(lambda: self.open(self.path.get())))
+        nav = ttk.Frame(parent)
+        nav.pack(fill="x")
+        for text, fn in (("Back", lambda: self.navigate(-1)), ("Forward", lambda: self.navigate(1)),
+                         ("Up", lambda: self.open(join(remote, self.current, ".."))),
+                         ("Refresh", lambda: self.open(self.current, remember=False)),
+                         ("Favorite +/-", self.favorite), ("New folder", lambda: self.operation("New folder"))):
+            ttk.Button(nav, text=text, command=lambda f=fn: app.safe(f)).pack(side="left")
+        self.favorites = ttk.Combobox(parent, state="readonly")
+        self.favorites.pack(fill="x")
+        self.favorites.bind("<<ComboboxSelected>>", lambda _: app.safe(lambda: self.open(self.favorites.get())))
+        self.update_favorites()
+        ttk.Label(parent, text="Filter name").pack(anchor="w")
+        ttk.Entry(parent, textvariable=self.filter).pack(fill="x")
+        self.filter.trace_add("write", lambda *_: self.draw())
+        body = ttk.Frame(parent)
+        body.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(body, columns=("name", "size", "type", "modified"), show="headings",
+                                 selectmode="extended")
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(fill="both", expand=True)
+        for i, (name, width) in enumerate((("name", 210), ("size", 70), ("type", 60), ("modified", 130))):
+            self.tree.heading(name, text=name.title(), command=lambda index=i: self.sort(index))
+            self.tree.column(name, width=width)
+        self.tree.bind("<Double-1>", lambda _: app.safe(self.open_selected))
+        self.tree.bind("<Button-3>", self.context)
+        self.storage = ttk.Label(parent)
+        self.storage.pack(anchor="w")
+
+    def update_favorites(self):
+        key = "android_favorites" if self.remote else "pc_favorites"
+        defaults = list(SHORTCUTS) if self.remote else [str(Path.home()), "/"]
+        if self.remote and self.app.serial():
+            try:
+                defaults += [item[1] for item in entries(True, "/storage", self.app.serial())
+                             if item[2] == "Folder" and item[0] not in ("emulated", "self")]
+            except (OSError, RuntimeError, ValueError):
+                pass
+        self.favorites["values"] = list(dict.fromkeys(defaults + self.app.prefs.get(key, [])))
+
+    def favorite(self):
+        if not self.current:
+            return
+        key = "android_favorites" if self.remote else "pc_favorites"
+        favorites = self.app.prefs.setdefault(key, [])
+        if self.current in favorites:
+            favorites.remove(self.current)
+        else:
+            favorites.append(self.current)
+        self.update_favorites()
+
+    def open(self, path, remember=True):
+        if not path:
+            return
+        path = (posixpath.normpath if self.remote else os.path.abspath)(path)
+        if self.remote and not path.startswith("/"):
+            raise ValueError("Enter an absolute Android directory.")
+        self.rows = entries(self.remote, path, self.app.serial())
+        if remember and path != self.current:
+            self.history = self.history[:self.index + 1] + [path]
+            self.index = len(self.history) - 1
+        self.current = path
+        self.path.set(path)
+        self.draw()
+        try:
+            free = (int(shell(self.app.serial(), f"df -k -- {shlex.quote(path)}").splitlines()[-1].split()[3]) * 1024
+                    if self.remote else shutil.disk_usage(path).free)
+            self.storage["text"] = f"Available {free / (1024 ** 3):.2f} GiB"
+        except (OSError, ValueError, RuntimeError, IndexError):
+            self.storage["text"] = "Available storage unknown"
+
+    def navigate(self, offset):
+        index = self.index + offset
+        if 0 <= index < len(self.history):
+            self.open(self.history[index], remember=False)
+            self.index = index
+
+    def draw(self):
+        self.tree.delete(*self.tree.get_children())
+        self.items = {}
+        for entry in self.rows:
+            name, path, kind, size, modified = entry
+            if self.filter.get().casefold() not in name.casefold():
+                continue
+            row = self.tree.insert("", "end", values=(
+                name, f"{size:,}" if kind == "File" else "-", kind,
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(modified))))
+            self.items[row] = entry
+
+    def sort(self, index):
+        key = (0, 3, 2, 4)[index]
+        self.reverse = not self.reverse
+        self.rows.sort(key=lambda entry: entry[key], reverse=self.reverse)
+        self.draw()
+
+    def selected(self):
+        return [self.items[key] for key in self.tree.selection()]
+
+    def open_selected(self):
+        for item in self.selected()[:1]:
+            if item[2] == "Folder":
+                self.open(item[1])
+
+    def context(self, event):
+        row = self.tree.identify_row(event.y)
+        if row and row not in self.tree.selection():
+            self.tree.selection_set(row)
+        menu = tk.Menu(self.tree, tearoff=False)
+        for action in ("Properties", "Copy paths", "New folder", "Rename", "Copy to folder", "Move to folder", "Delete"):
+            menu.add_command(label=action, command=lambda name=action: self.app.safe(lambda: self.operation(name)))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def operation(self, action):
+        items = self.selected()
+        if action == "Copy paths":
+            self.tree.clipboard_clear()
+            self.tree.clipboard_append("\n".join(item[1] for item in items))
+            return
+        if action == "Properties":
+            messagebox.showinfo("Properties", "\n".join(f"{item[1]} | {item[2]} | {item[3]} bytes" for item in items))
+            return
+        serial = self.app.serial()
+        if action == "New folder":
+            name = simpledialog.askstring(action, "New directory name")
+            if name:
+                target = join(self.remote, self.current, checked_name(name))
+                if self.remote:
+                    shell(serial, f"mkdir -- {shlex.quote(target)}")
+                else:
+                    Path(target).mkdir()
+        elif action == "Delete":
+            if not items or not messagebox.askyesno("Delete", f"Permanently delete {len(items)} selected item(s)?"):
+                return
+            for _, path, kind, *_ in items:
+                if self.remote:
+                    shell(serial, f"rm -r -- {shlex.quote(path)}", timeout=0)
+                elif kind == "Folder" and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    Path(path).unlink()
+        else:
+            if not items:
+                return
+            if action == "Rename" and len(items) != 1:
+                raise ValueError("Select exactly one item to rename.")
+            prompt = "New filename" if action == "Rename" else "Existing destination directory"
+            choice = simpledialog.askstring(action, prompt, initialvalue=items[0][0] if action == "Rename" else self.current)
+            if not choice:
+                return
+            if action != "Rename":
+                if not choice.startswith("/"):
+                    raise ValueError("Use an absolute destination directory.")
+                entries(self.remote, choice, serial)
+            for name, source, kind, *_ in items:
+                target = join(self.remote, self.current, checked_name(choice)) if action == "Rename" else join(self.remote, choice, name)
+                if target.startswith(source.rstrip("/") + "/") or exists(self.remote, serial, target):
+                    raise FileExistsError("Choose a non-existing destination outside the source.")
+                if self.remote:
+                    command = "cp -anT" if action == "Copy to folder" else "mv -nT"
+                    shell(serial, f"{command} -- {shlex.quote(source)} {shlex.quote(target)}", timeout=0)
+                elif action == "Copy to folder":
+                    if kind == "Folder":
+                        shutil.copytree(source, target, symlinks=True)
+                    else:
+                        with open(source, "rb") as incoming, open(target, "xb") as outgoing:
+                            shutil.copyfileobj(incoming, outgoing)
+                else:
+                    subprocess.run(["mv", "-nT", "--", source, target], check=True)
+        self.open(self.current, remember=False)
+
+
+def checked_name(name):
+    if not name or name in (".", "..") or "/" in name or "\0" in name:
+        raise ValueError("Enter a single filename.")
+    return name
+
+
+class Manager:
+    def __init__(self, root, devices):
+        self.root, self.devices = root, devices
+        self.prefs = json.loads(PREFS.read_text()) if PREFS.exists() else {}
+        self.display = tk.StringVar()
+        self.verify = tk.BooleanVar(value=self.prefs.get("verify", True))
+        self.status = tk.StringVar()
+        self.working, self.paused = None, False
+        self.jobs = {}
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        root.title("Android File Manager")
+        root.geometry(self.prefs.get("geometry", "1180x720"))
+        selector = ttk.Combobox(root, textvariable=self.display, state="readonly",
+                                values=[f"{d['name']} [{d['transport']}] {d['serial']}" for d in devices])
+        selector.pack(fill="x")
+        if devices:
+            selector.current(next((i for i, device in enumerate(devices) if device["serial"] == self.prefs.get("serial")), 0))
+        selector.bind("<<ComboboxSelected>>", lambda _: self.safe(self.open_device))
+        self.selector = selector
+        panes = ttk.Panedwindow(root, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        for remote, title in ((False, "Linux PC"), (True, "Android")):
+            pane = ttk.Labelframe(panes, text=title, padding=6)
+            panes.add(pane, weight=1)
+            browser = Browser(self, pane, remote)
+            if remote:
+                self.android = browser
+            else:
+                self.pc = browser
+        bar = ttk.Frame(root)
+        bar.pack(fill="x")
+        for label, action in (("Push to Android", lambda: self.enqueue(True)), ("Pull to PC", lambda: self.enqueue(False)),
+                              ("Cancel current", self.cancel), ("Retry selected", self.retry),
+                              ("Resume queue", self.resume), ("Clear completed", self.clear)):
+            ttk.Button(bar, text=label, command=lambda f=action: self.safe(f)).pack(side="left")
+        ttk.Checkbutton(bar, text="Verify with SHA-256", variable=self.verify).pack(side="left")
+        self.progress = ttk.Progressbar(root, mode="indeterminate")
+        self.progress.pack(fill="x")
+        self.queue = ttk.Treeview(root, columns=("file", "target", "state", "speed"), show="headings", height=5)
+        for label in ("file", "target", "state", "speed"):
+            self.queue.heading(label, text=label.title())
+        self.queue.pack(fill="x")
+        self.queue.bind("<<TreeviewSelect>>", self.describe)
+        ttk.Label(root, textvariable=self.status, wraplength=1150).pack(fill="x")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.safe(lambda: self.pc.open(self.prefs.get("pc_path", str(Path.home()))))
+        if devices:
+            self.safe(self.open_device)
+        self.poll()
+
+    def serial(self):
+        index = self.selector.current()
+        return self.devices[index]["serial"] if index >= 0 else ""
+
+    def safe(self, action):
+        try:
+            action()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.status.set(str(error))
+
+    def open_device(self):
+        self.android.current = ""
+        self.android.history, self.android.index = [], -1
+        self.android.rows = []
+        self.android.draw()
+        self.android.path.set("")
+        self.android.update_favorites()
+        self.android.open(self.prefs.get("android_paths", {}).get(self.serial(), "/sdcard"))
+
+    def enqueue(self, push):
+        source, dest = (self.pc, self.android) if push else (self.android, self.pc)
+        serial = self.serial()
+        if not serial or not source.current or not dest.current:
+            raise RuntimeError("Open both directories first.")
+        bulk = ""
+        for name, path, kind, *_ in source.selected():
+            if kind not in ("File", "Folder"):
+                continue
+            target = join(push, dest.current, name)
+            overwrite = False
+            while exists(push, serial, target):
+                collision = next((entry for entry in dest.rows if entry[1] == target), None)
+                can_overwrite = kind == "File" and collision and collision[2] == "File"
+                choice = bulk if bulk and (bulk != "overwrite" or can_overwrite) else simpledialog.askstring(
+                    "File conflict", "Type skip, rename" + (", or overwrite" if can_overwrite else ""), initialvalue="skip")
+                choice = (choice or "skip").strip().lower()
+                if choice not in ("skip", "rename", "overwrite"):
+                    raise ValueError("Unknown conflict action.")
+                if not bulk and messagebox.askyesno("Apply choice", "Use this action for the remaining conflicts?"):
+                    bulk = choice
+                if choice == "rename":
+                    new = simpledialog.askstring("Rename transfer", "New filename", initialvalue=name)
+                    if new:
+                        target = join(push, dest.current, checked_name(new))
+                        continue
+                    choice = "skip"
+                overwrite = choice == "overwrite" and bool(can_overwrite)
+                break
+            if exists(push, serial, target) and not overwrite:
+                continue
+            row = self.queue.insert("", "end", values=(name, serial, "Queued", "-"))
+            self.jobs[row] = ((serial, push, path, target, kind, self.verify.get(), overwrite), "Queued", "")
+
+    def describe(self, _=None):
+        for row in self.queue.selection()[:1]:
+            job, state, detail = self.jobs[row]
+            self.status.set(f"{state} | {job[2]} → {job[3]} | {detail}")
+
+    def set_job(self, row, state, detail=""):
+        job = self.jobs[row][0]
+        self.jobs[row] = (job, state, detail)
+        self.queue.set(row, "state", state)
+        self.queue.set(row, "speed", detail if detail.endswith("MiB/s") else "-")
+
+    def poll(self):
+        if self.working:
+            row, future, canceled, started = self.working
+            if future.done():
+                try:
+                    state, detail = future.result()
+                except Exception as error:
+                    state, detail = "Failed", str(error)
+                self.set_job(row, state, detail)
+                self.status.set(f"{state} after {time.monotonic()-started:.1f}s. {detail}")
+                self.working = None
+                self.progress.stop()
+                self.paused = state in ("Failed", "Canceled")
+        if not self.working and not self.paused:
+            for row, (job, state, _) in self.jobs.items():
+                if state == "Queued":
+                    canceled = threading.Event()
+                    self.working = (row, self.pool.submit(transfer, job, canceled), canceled, time.monotonic())
+                    self.set_job(row, "Transferring")
+                    self.progress.start()
+                    self.status.set(f"{job[2]} → {job[3]}")
+                    break
+        self.root.after(200, self.poll)
+
+    def cancel(self):
+        if self.working:
+            self.working[2].set()
+
+    def retry(self):
+        for row in self.queue.selection():
+            if self.jobs[row][1] in ("Canceled", "Failed"):
+                self.set_job(row, "Queued")
+        self.resume()
+
+    def resume(self):
+        self.paused = False
+
+    def clear(self):
+        for row, (_, status, _) in list(self.jobs.items()):
+            if status in ("ADB completed", "Size checked", "SHA-256 verified"):
+                self.queue.delete(row)
+                del self.jobs[row]
+
+    def close(self):
+        if self.working:
+            self.status.set("Wait for the current transfer or cancel it before closing.")
+            return
+        if any(state == "Queued" for _, state, _ in self.jobs.values()) and not messagebox.askyesno("Close", "Discard queued transfers?"):
+            return
+        if self.android.current:
+            self.prefs.setdefault("android_paths", {})[self.serial()] = self.android.current
+        self.prefs.update(geometry=self.root.geometry(), pc_path=self.pc.current, verify=self.verify.get(),
+                          serial=self.serial())
+        PREFS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = PREFS.with_suffix(".tmp-" + uuid.uuid4().hex)
+        try:
+            temporary.write_text(json.dumps(self.prefs, indent=2), encoding="utf-8")
+            if PREFS.exists():
+                shutil.copyfile(PREFS, PREFS.with_suffix(".json.bak"))
+            temporary.replace(PREFS)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self.pool.shutdown(wait=False)
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    root.configure(background="#20232a")
+    style.configure(".", background="#282d36", foreground="#eff3f8")
+    style.configure("Treeview", fieldbackground="#20232a", background="#20232a")
+    style.configure("TEntry", fieldbackground="#20232a", insertcolor="#eff3f8")
+    Manager(root, json.loads(sys.argv[1]))
+    root.mainloop()
